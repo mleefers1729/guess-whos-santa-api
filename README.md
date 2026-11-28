@@ -46,6 +46,23 @@ counts include only retained parties (including players added by others); they
 decrease as players are removed or parties expire. A database trigger counts
 successful new parties even after their records are deleted.
 
+The admin response also includes `history_started_at` and `history`, an ordered
+array of UTC daily values for every card. Browser, page load, party creation,
+and ad totals are cumulative; active party/player values represent the end of
+the day, or the current value for today. Browser totals can use existing
+first-seen timestamps and ad totals use existing daily aggregates. Detailed
+page load, party, active-count, and rolling seven-day browser history begins
+with this migration; unavailable values are `null`, including seven-day
+browser values for past days until a full seven days have been recorded. Today's
+seven-day value uses existing last-seen timestamps. Existing totals
+become the initial baseline, not fabricated daily activity.
+
+To maintain this history after party cleanup, the database retains party and
+player IDs with start, deletion, and party creation timestamps, without names
+or photos. Daily visit records retain the existing anonymous browser hash and
+last visit time for that day. These statistics have no automatic deletion
+schedule. Active history applies the configured party retention period.
+
 `POST /api/monitor/ad-events` accepts `{placement, event, destination?}` without
 sign-in, but requires `X-Santa-Request: 1`, rejects cross-site requests, and is
 limited to 120 events/minute/IP. Placements are `home`, `lobby`, `guessing`, and

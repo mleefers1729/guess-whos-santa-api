@@ -716,6 +716,7 @@ test('ad tracking rejects invalid or cross-site events without incrementing coun
 
 test('monitor requires the admin session and counts visits and retained parties', { skip }, async (t) => {
   const { call, signIn } = await serve(t);
+  t.after(() => pool.query('DELETE FROM login_codes WHERE email = $1', ['mitchell.leefers@gmail.com']));
   assert.equal((await call('GET', '/api/monitor/stats')).status, 401);
   const other = await signIn();
   assert.equal((await call('GET', '/api/monitor/stats', { cookie: other.cookie })).status, 403);
@@ -740,10 +741,45 @@ test('monitor requires the admin session and counts visits and retained parties'
   assert.equal(Number(stats.body.parties_created), Number(before.parties_created) + 1);
   assert.equal(Number(stats.body.active_parties), Number(before.active_parties) + 1);
   assert.equal(Number(stats.body.active_players), Number(before.active_players) + 2);
+  const today = stats.body.history.at(-1);
+  for (const metric of ['browsers', 'browsers_7d', 'page_loads', 'parties_created', 'active_parties', 'active_players', 'ad_impressions', 'ad_clicks']) {
+    assert.equal(Number(today[metric]), Number(stats.body[metric]), `${metric} matches its card`);
+  }
   await pool.query('DELETE FROM parties WHERE code = $1', [created.body.code]);
   const after = (await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie })).body;
   assert.equal(Number(after.parties_created), Number(stats.body.parties_created));
   assert.equal(Number(after.active_players), Number(before.active_players));
+  assert.equal(Number(after.history.at(-1).active_players), Number(after.active_players));
+});
+
+test('monitor history preserves daily counts, retention, and unavailable earlier values', { skip }, async (t) => {
+  const { call, signIn } = await serve(t);
+  const adminUser = await signIn('mitchell.leefers@gmail.com');
+  const original = (await pool.query('SELECT started_at FROM monitor_history')).rows[0].started_at;
+  const partyId = randomUUID();
+  const expiredPartyId = randomUUID();
+  const visitorHash = randomBytes(32);
+  t.after(async () => {
+    await pool.query('DELETE FROM monitor_lifetimes WHERE id = ANY($1::uuid[])', [[partyId, expiredPartyId]]);
+    await pool.query('DELETE FROM monitor_visitor_daily WHERE token_hash = $1', [visitorHash]);
+    await pool.query('UPDATE monitor_history SET started_at = $1', [original]);
+    await pool.query('DELETE FROM login_codes WHERE email = $1', ['mitchell.leefers@gmail.com']);
+  });
+  await pool.query("UPDATE monitor_history SET started_at = now() - interval '100 days'");
+  await pool.query(`INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at, ended_at)
+    VALUES ($1, 'party', now() - interval '80 days', now() - interval '80 days', now() - interval '70 days')`, [partyId]);
+  await pool.query(`INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at)
+    VALUES ($1, 'party', now() - interval '60 days', now() - interval '60 days')`, [expiredPartyId]);
+  await pool.query(`INSERT INTO monitor_visitor_daily (day, token_hash, last_seen)
+    VALUES ((now() AT TIME ZONE 'UTC')::date - 80, $1, ((now() AT TIME ZONE 'UTC')::date - 80 + time '12:00') AT TIME ZONE 'UTC'),
+      ((now() AT TIME ZONE 'UTC')::date - 79, $1, ((now() AT TIME ZONE 'UTC')::date - 79 + time '12:00') AT TIME ZONE 'UTC')`, [visitorHash]);
+  const stats = (await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie })).body;
+  assert.ok(stats.history.length >= 101, 'all-time history extends beyond 90 days');
+  assert.equal(stats.history.at(-80).browsers_7d, 1, 'repeat visits count one browser');
+  assert.equal(stats.history.at(-78).active_parties, 1);
+  assert.equal(stats.history.at(-68).active_parties, 0, 'deleted parties stop being active');
+  assert.equal(stats.history.at(-20).active_parties, 0, 'expired parties stop being active even before cleanup');
+  assert.equal(stats.history[0].browsers_7d, null);
 });
 
 test('email accounts restore hosted parties across visits and API instances without local tokens', { skip }, async (t) => {

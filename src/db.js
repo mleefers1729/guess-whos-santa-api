@@ -113,9 +113,77 @@ CREATE TABLE IF NOT EXISTS monitor_visitors (
   first_seen timestamptz NOT NULL DEFAULT now(),
   last_seen timestamptz NOT NULL DEFAULT now()
 );
+CREATE TABLE IF NOT EXISTS monitor_history (
+  id boolean PRIMARY KEY DEFAULT true CHECK (id),
+  started_at timestamptz NOT NULL DEFAULT now(),
+  baseline_page_loads bigint NOT NULL,
+  baseline_parties_created bigint NOT NULL
+);
+INSERT INTO monitor_history (id, baseline_page_loads, baseline_parties_created)
+  SELECT true, page_loads, parties_created FROM monitor_totals WHERE id = true
+  ON CONFLICT DO NOTHING;
+CREATE TABLE IF NOT EXISTS monitor_daily (
+  day date PRIMARY KEY,
+  page_loads bigint NOT NULL DEFAULT 0,
+  parties_created bigint NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS monitor_visitor_daily (
+  day date NOT NULL,
+  token_hash bytea NOT NULL,
+  last_seen timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (day, token_hash)
+);
+CREATE TABLE IF NOT EXISTS monitor_lifetimes (
+  id uuid NOT NULL,
+  kind text NOT NULL CHECK (kind IN ('party', 'player')),
+  started_at timestamptz NOT NULL,
+  party_created_at timestamptz NOT NULL,
+  ended_at timestamptz,
+  PRIMARY KEY (kind, id)
+);
+CREATE OR REPLACE FUNCTION monitor_lifetime_change() RETURNS trigger AS $$
+DECLARE
+  item_kind text := CASE WHEN TG_TABLE_NAME = 'parties' THEN 'party' ELSE 'player' END;
+  party_start timestamptz;
+BEGIN
+  IF TG_OP = 'UPDATE' THEN
+    UPDATE monitor_lifetimes SET party_created_at = NEW.created_at
+      WHERE (kind = 'party' AND id = NEW.id)
+        OR (kind = 'player' AND id IN (SELECT id FROM players WHERE party_id = NEW.id));
+    RETURN NEW;
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    IF item_kind = 'party' THEN
+      party_start := NEW.created_at;
+    ELSE
+      SELECT created_at INTO party_start FROM parties WHERE id = NEW.party_id;
+    END IF;
+    INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at)
+      VALUES (NEW.id, item_kind, now(), party_start);
+    RETURN NEW;
+  END IF;
+  UPDATE monitor_lifetimes SET ended_at = now() WHERE kind = item_kind AND id = OLD.id;
+  RETURN OLD;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS monitor_party_lifetime_trigger ON parties;
+CREATE TRIGGER monitor_party_lifetime_trigger AFTER INSERT OR DELETE OR UPDATE OF created_at ON parties
+  FOR EACH ROW EXECUTE FUNCTION monitor_lifetime_change();
+DROP TRIGGER IF EXISTS monitor_player_lifetime_trigger ON players;
+CREATE TRIGGER monitor_player_lifetime_trigger AFTER INSERT OR DELETE ON players
+  FOR EACH ROW EXECUTE FUNCTION monitor_lifetime_change();
+INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at)
+  SELECT p.id, 'party', h.started_at, p.created_at FROM parties p CROSS JOIN monitor_history h
+  ON CONFLICT DO NOTHING;
+INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at)
+  SELECT pl.id, 'player', h.started_at, p.created_at
+  FROM players pl JOIN parties p ON p.id = pl.party_id CROSS JOIN monitor_history h
+  ON CONFLICT DO NOTHING;
 CREATE OR REPLACE FUNCTION monitor_party_created() RETURNS trigger AS $$
 BEGIN
   UPDATE monitor_totals SET parties_created = parties_created + 1 WHERE id = true;
+  INSERT INTO monitor_daily (day, parties_created) VALUES ((now() AT TIME ZONE 'UTC')::date, 1)
+  ON CONFLICT (day) DO UPDATE SET parties_created = monitor_daily.parties_created + 1;
   RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
@@ -159,6 +227,12 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
           INSERT INTO monitor_visitors (token_hash) VALUES ($1)
           ON CONFLICT (token_hash) DO UPDATE SET last_seen = now()`, [tokenHash]);
         await client.query('UPDATE monitor_totals SET page_loads = page_loads + 1 WHERE id = true');
+        await client.query(`
+          INSERT INTO monitor_daily (day, page_loads) VALUES ((now() AT TIME ZONE 'UTC')::date, 1)
+          ON CONFLICT (day) DO UPDATE SET page_loads = monitor_daily.page_loads + 1`);
+        await client.query(`
+          INSERT INTO monitor_visitor_daily (day, token_hash) VALUES ((now() AT TIME ZONE 'UTC')::date, $1)
+          ON CONFLICT (day, token_hash) DO UPDATE SET last_seen = now()`, [tokenHash]);
       });
     },
 
@@ -193,6 +267,42 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
               GROUP BY day
             ) totals USING (day)
           ) AS ad_daily,
+          h.started_at AS history_started_at,
+          (SELECT json_agg(json_build_object(
+              'day', to_char(d.day, 'YYYY-MM-DD'),
+              'browsers', CASE WHEN d.day >= (m.started_at AT TIME ZONE 'UTC')::date THEN
+                (SELECT count(*) FROM monitor_visitors v WHERE v.first_seen < d.at_time) END,
+              'browsers_7d', CASE WHEN d.day = (now() AT TIME ZONE 'UTC')::date THEN
+                (SELECT count(*) FROM monitor_visitors WHERE last_seen >= now() - interval '7 days')
+                WHEN d.at_time - interval '7 days' >= h.started_at THEN
+                (SELECT count(DISTINCT v.token_hash) FROM monitor_visitor_daily v
+                  WHERE v.day BETWEEN (d.at_time AT TIME ZONE 'UTC')::date - 7 AND d.day
+                    AND v.last_seen >= d.at_time - interval '7 days' AND v.last_seen < d.at_time) END,
+              'page_loads', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
+                h.baseline_page_loads + (SELECT coalesce(sum(page_loads), 0) FROM monitor_daily WHERE day <= d.day) END,
+              'parties_created', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
+                h.baseline_parties_created + (SELECT coalesce(sum(parties_created), 0) FROM monitor_daily WHERE day <= d.day) END,
+              'active_parties', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
+                (SELECT count(*) FROM monitor_lifetimes l WHERE l.kind = 'party' AND l.started_at < d.at_time
+                  AND (l.ended_at IS NULL OR l.ended_at >= d.at_time)
+                  AND l.party_created_at > d.at_time - make_interval(days => $1)) END,
+              'active_players', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
+                (SELECT count(*) FROM monitor_lifetimes l WHERE l.kind = 'player' AND l.started_at < d.at_time
+                  AND (l.ended_at IS NULL OR l.ended_at >= d.at_time)
+                  AND l.party_created_at > d.at_time - make_interval(days => $1)) END,
+              'ad_impressions', CASE WHEN d.day >= (m.ad_started_at AT TIME ZONE 'UTC')::date THEN
+                (SELECT coalesce(sum(impressions), 0) FROM monitor_ad_daily WHERE day <= d.day) END,
+              'ad_clicks', CASE WHEN d.day >= (m.ad_started_at AT TIME ZONE 'UTC')::date THEN
+                (SELECT coalesce(sum(clicks), 0) FROM monitor_ad_daily WHERE day <= d.day) END
+            ) ORDER BY d.day)
+            FROM (
+              SELECT day::date AS day, least(now(), (day::date + 1)::timestamp AT TIME ZONE 'UTC') AS at_time
+              FROM generate_series(
+                least((m.started_at AT TIME ZONE 'UTC')::date, (m.ad_started_at AT TIME ZONE 'UTC')::date,
+                  (h.started_at AT TIME ZONE 'UTC')::date),
+                (now() AT TIME ZONE 'UTC')::date, interval '1 day') AS day
+            ) d
+          ) AS history,
           (SELECT count(*) FROM monitor_visitors) AS browsers,
           (SELECT count(*) FROM monitor_visitors WHERE last_seen >= now() - interval '7 days') AS browsers_7d,
           (SELECT count(*) FROM parties WHERE created_at > now() - make_interval(days => $1)) AS active_parties,
@@ -201,7 +311,7 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
           (SELECT count(*) FROM parties WHERE phase = 'lobby' AND created_at > now() - make_interval(days => $1)) AS lobby,
           (SELECT count(*) FROM parties WHERE phase = 'guessing' AND created_at > now() - make_interval(days => $1)) AS guessing,
           (SELECT count(*) FROM parties WHERE phase = 'reveal' AND created_at > now() - make_interval(days => $1)) AS reveal
-        FROM monitor_totals m WHERE m.id = true`, [retentionDays]);
+        FROM monitor_totals m JOIN monitor_history h ON h.id = m.id WHERE m.id = true`, [retentionDays]);
       return rows[0];
     },
 
