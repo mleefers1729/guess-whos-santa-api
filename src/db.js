@@ -271,8 +271,8 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
           h.started_at AS history_started_at,
           (SELECT json_agg(json_build_object(
               'day', to_char(d.day, 'YYYY-MM-DD'),
-              'browsers', CASE WHEN d.day >= (m.started_at AT TIME ZONE 'UTC')::date THEN
-                (SELECT count(*) FROM monitor_visitors v WHERE v.first_seen < d.at_time) END,
+              'browsers', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
+                (SELECT count(*) FROM monitor_visitor_daily v WHERE v.day = d.day) END,
               'browsers_7d', CASE WHEN d.day = (now() AT TIME ZONE 'UTC')::date THEN
                 (SELECT count(*) FROM monitor_visitors WHERE last_seen >= now() - interval '7 days')
                 WHEN d.at_time - interval '7 days' >= h.started_at THEN
@@ -280,9 +280,9 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
                   WHERE v.day BETWEEN (d.at_time AT TIME ZONE 'UTC')::date - 7 AND d.day
                     AND v.last_seen >= d.at_time - interval '7 days' AND v.last_seen < d.at_time) END,
               'page_loads', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
-                h.baseline_page_loads + (SELECT coalesce(sum(page_loads), 0) FROM monitor_daily WHERE day <= d.day) END,
+                (SELECT coalesce(sum(page_loads), 0) FROM monitor_daily WHERE day = d.day) END,
               'parties_created', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
-                h.baseline_parties_created + (SELECT coalesce(sum(parties_created), 0) FROM monitor_daily WHERE day <= d.day) END,
+                (SELECT coalesce(sum(parties_created), 0) FROM monitor_daily WHERE day = d.day) END,
               'active_parties', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
                 (SELECT count(*) FROM monitor_lifetimes l WHERE l.kind = 'party' AND l.started_at < d.at_time
                   AND (l.ended_at IS NULL OR l.ended_at >= d.at_time)
@@ -292,9 +292,9 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
                   AND (l.ended_at IS NULL OR l.ended_at >= d.at_time)
                   AND l.party_created_at > d.at_time - make_interval(days => $1)) END,
               'ad_impressions', CASE WHEN d.day >= (m.ad_started_at AT TIME ZONE 'UTC')::date THEN
-                (SELECT coalesce(sum(impressions), 0) FROM monitor_ad_daily WHERE day <= d.day) END,
+                (SELECT coalesce(sum(impressions), 0) FROM monitor_ad_daily WHERE day = d.day) END,
               'ad_clicks', CASE WHEN d.day >= (m.ad_started_at AT TIME ZONE 'UTC')::date THEN
-                (SELECT coalesce(sum(clicks), 0) FROM monitor_ad_daily WHERE day <= d.day) END
+                (SELECT coalesce(sum(clicks), 0) FROM monitor_ad_daily WHERE day = d.day) END
             ) ORDER BY d.day)
             FROM (
               SELECT day::date AS day, least(now(), (day::date + 1)::timestamp AT TIME ZONE 'UTC') AS at_time

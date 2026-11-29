@@ -47,15 +47,15 @@ decrease as players are removed or parties expire. A database trigger counts
 successful new parties even after their records are deleted.
 
 The admin response also includes `history_started_at` and `history`, an ordered
-array of UTC daily values for every card. Browser, page load, party creation,
-and ad totals are cumulative; active party/player values represent the end of
-the day, or the current value for today. Browser totals can use existing
-first-seen timestamps and ad totals use existing daily aggregates. Detailed
-page load, party, active-count, and rolling seven-day browser history begins
-with this migration; unavailable values are `null`, including seven-day
+array of UTC daily values for every card. Browser values count unique browsers
+visiting that day; page loads, parties created, and ad events are daily counts,
+not cumulative totals. Active party/player and rolling seven-day browser values
+represent the end of the day, or the current value for today. The ad series uses
+existing daily aggregates. Daily browser, page load, party, active-count, and
+rolling seven-day browser history begins with the history migration; its first
+day may be partial. Earlier unavailable values are `null`, including seven-day
 browser values for past days until a full seven days have been recorded. Today's
-seven-day value uses existing last-seen timestamps. Existing totals
-become the initial baseline, not fabricated daily activity.
+seven-day value uses existing last-seen timestamps.
 
 To maintain this history after party cleanup, the database retains party and
 player IDs with start, deletion, and party creation timestamps, without names

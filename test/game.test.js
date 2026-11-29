@@ -748,9 +748,13 @@ test('monitor requires the admin session and counts visits and retained parties'
   assert.equal(Number(stats.body.active_parties), Number(before.active_parties) + 1);
   assert.equal(Number(stats.body.active_players), Number(before.active_players) + 2);
   const today = stats.body.history.at(-1);
-  for (const metric of ['browsers', 'browsers_7d', 'page_loads', 'parties_created', 'active_parties', 'active_players', 'ad_impressions', 'ad_clicks']) {
+  for (const metric of ['browsers_7d', 'active_parties', 'active_players']) {
     assert.equal(Number(today[metric]), Number(stats.body[metric]), `${metric} matches its card`);
   }
+  const previousToday = before.history.at(-1);
+  assert.equal(today.browsers, previousToday.browsers + 1, 'repeat loads from the same browser count once');
+  assert.equal(today.page_loads, previousToday.page_loads + 2);
+  assert.equal(today.parties_created, previousToday.parties_created + 1);
   await pool.query('DELETE FROM parties WHERE code = $1', [created.body.code]);
   const after = (await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie })).body;
   assert.equal(Number(after.parties_created), Number(stats.body.parties_created));
@@ -761,27 +765,53 @@ test('monitor requires the admin session and counts visits and retained parties'
 test('monitor history preserves daily counts, retention, and unavailable earlier values', { skip }, async (t) => {
   const { call, signIn } = await serve(t);
   const adminUser = await signIn('mitchell.leefers@gmail.com');
-  const original = (await pool.query('SELECT started_at FROM monitor_history')).rows[0].started_at;
+  const original = (await pool.query(`SELECT h.started_at AS history_started_at, m.started_at, m.ad_started_at
+    FROM monitor_history h JOIN monitor_totals m USING (id)`)).rows[0];
   const partyId = randomUUID();
   const expiredPartyId = randomUUID();
   const visitorHash = randomBytes(32);
+  const secondVisitorHash = randomBytes(32);
   t.after(async () => {
     await pool.query('DELETE FROM monitor_lifetimes WHERE id = ANY($1::uuid[])', [[partyId, expiredPartyId]]);
-    await pool.query('DELETE FROM monitor_visitor_daily WHERE token_hash = $1', [visitorHash]);
-    await pool.query('UPDATE monitor_history SET started_at = $1', [original]);
+    await pool.query('DELETE FROM monitor_visitor_daily WHERE token_hash = ANY($1::bytea[])', [[visitorHash, secondVisitorHash]]);
+    await pool.query("DELETE FROM monitor_daily WHERE day IN ((now() AT TIME ZONE 'UTC')::date - 80, (now() AT TIME ZONE 'UTC')::date - 79)");
+    await pool.query("DELETE FROM monitor_ad_daily WHERE day IN ((now() AT TIME ZONE 'UTC')::date - 80, (now() AT TIME ZONE 'UTC')::date - 79)");
+    await pool.query('UPDATE monitor_history SET started_at = $1', [original.history_started_at]);
+    await pool.query('UPDATE monitor_totals SET started_at = $1, ad_started_at = $2', [original.started_at, original.ad_started_at]);
     await pool.query('DELETE FROM login_codes WHERE email = $1', ['mitchell.leefers@gmail.com']);
   });
   await pool.query("UPDATE monitor_history SET started_at = now() - interval '100 days'");
+  await pool.query("UPDATE monitor_totals SET started_at = now() - interval '110 days', ad_started_at = now() - interval '90 days'");
   await pool.query(`INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at, ended_at)
     VALUES ($1, 'party', now() - interval '80 days', now() - interval '80 days', now() - interval '70 days')`, [partyId]);
   await pool.query(`INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at)
     VALUES ($1, 'party', now() - interval '60 days', now() - interval '60 days')`, [expiredPartyId]);
   await pool.query(`INSERT INTO monitor_visitor_daily (day, token_hash, last_seen)
     VALUES ((now() AT TIME ZONE 'UTC')::date - 80, $1, ((now() AT TIME ZONE 'UTC')::date - 80 + time '12:00') AT TIME ZONE 'UTC'),
-      ((now() AT TIME ZONE 'UTC')::date - 79, $1, ((now() AT TIME ZONE 'UTC')::date - 79 + time '12:00') AT TIME ZONE 'UTC')`, [visitorHash]);
+      ((now() AT TIME ZONE 'UTC')::date - 80, $2, ((now() AT TIME ZONE 'UTC')::date - 80 + time '12:00') AT TIME ZONE 'UTC'),
+      ((now() AT TIME ZONE 'UTC')::date - 79, $1, ((now() AT TIME ZONE 'UTC')::date - 79 + time '12:00') AT TIME ZONE 'UTC')`, [visitorHash, secondVisitorHash]);
+  await pool.query(`INSERT INTO monitor_daily (day, page_loads, parties_created)
+    VALUES ((now() AT TIME ZONE 'UTC')::date - 80, 5, 2),
+      ((now() AT TIME ZONE 'UTC')::date - 79, 3, 1)`);
+  await pool.query(`INSERT INTO monitor_ad_daily (day, placement, impressions, clicks)
+    VALUES ((now() AT TIME ZONE 'UTC')::date - 80, 'home', 7, 2),
+      ((now() AT TIME ZONE 'UTC')::date - 80, 'lobby', 3, 1),
+      ((now() AT TIME ZONE 'UTC')::date - 79, 'home', 4, 1)`);
   const stats = (await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie })).body;
   assert.ok(stats.history.length >= 101, 'all-time history extends beyond 90 days');
-  assert.equal(stats.history.at(-80).browsers_7d, 1, 'repeat visits count one browser');
+  const firstDay = stats.history.at(-81);
+  const nextDay = stats.history.at(-80);
+  const noActivity = stats.history.at(-79);
+  for (const [metric, first, next] of [
+    ['browsers', 2, 1], ['page_loads', 5, 3], ['parties_created', 2, 1],
+    ['ad_impressions', 10, 4], ['ad_clicks', 3, 1],
+  ]) {
+    assert.equal(firstDay[metric], first, `${metric} counts only the first day`);
+    assert.equal(nextDay[metric], next, `${metric} is not cumulative`);
+    assert.equal(noActivity[metric], 0, `${metric} is zero on an inactive day`);
+    assert.equal(stats.history[0][metric], null, `${metric} is unavailable before tracking`);
+  }
+  assert.equal(nextDay.browsers_7d, 2, 'repeat visits count one browser in the rolling window');
   assert.equal(stats.history.at(-78).active_parties, 1);
   assert.equal(stats.history.at(-68).active_parties, 0, 'deleted parties stop being active');
   assert.equal(stats.history.at(-20).active_parties, 0, 'expired parties stop being active even before cleanup');
