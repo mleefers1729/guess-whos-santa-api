@@ -978,11 +978,13 @@ test('media consent is explicit, persisted per player, private to their crew, an
   assert.equal(uploaded.status, 201);
   assert.equal(uploaded.body.players.find((p) => p.id === host.playerId).mediaConsent.sharing.granted, true);
   assert.equal(uploaded.body.players.find((p) => p.id === host.playerId).disguise, 'happy');
-  const replaced = await upload({ source: 'camera', disguise: 'sneezy' });
-  assert.equal(replaced.status, 201);
-  assert.equal(replaced.body.players.find((p) => p.id === host.playerId).disguise, 'sneezy');
+  for (const disguise of ['surprised', 'curious', 'mischievous', 'chill', 'winky', 'starstruck', 'doc']) {
+    const replaced = await upload({ source: 'camera', disguise });
+    assert.equal(replaced.status, 201);
+    assert.equal(replaced.body.players.find((p) => p.id === host.playerId).disguise, disguise);
+  }
   const restored = await call('GET', `/api/parties/${code}`, { token: host.token });
-  assert.equal(restored.body.players.find((p) => p.id === host.playerId).disguise, 'sneezy');
+  assert.equal(restored.body.players.find((p) => p.id === host.playerId).disguise, 'doc');
   await call('PUT', path, { token: host.token, json: { kind: 'camera', granted: false } });
   assert.equal((await upload({ source: 'camera' })).status, 403, 'declining updates a previous grant');
   const stored = await pool.query('SELECT media_consent FROM players WHERE id = $1', [host.playerId]);

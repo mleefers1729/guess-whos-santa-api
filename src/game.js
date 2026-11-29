@@ -5,7 +5,11 @@ import multer from 'multer';
 import sharp from 'sharp';
 import { ImageError, parseAlignment, photoKeys, processPhoto } from './photos.js';
 
-const DISGUISES = new Set(['happy', 'sneezy', 'sleepy', 'grumpy', 'bashful', 'doc', 'dopey']);
+const DISGUISES = new Set([
+  'happy', 'surprised', 'curious', 'mischievous', 'chill', 'winky', 'starstruck',
+  // Keep accepting uploads from clients using the previous lineup.
+  'sneezy', 'sleepy', 'grumpy', 'bashful', 'doc', 'dopey',
+]);
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 6;
