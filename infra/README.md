@@ -44,6 +44,30 @@ The API creates its own tables at startup, signs photo URLs with a key pair the
 stack generates inside AWS (see below), and deletes parties older than 30 days hourly.
 After the one-time setup below, successful pushes to `main` deploy automatically.
 
+## Separate Mask deployment (not provisioned)
+
+The default CDK app and existing GitHub workflows continue to target only the
+Santa stack. `npm run synth -- --quiet --lookups false -c site=mask` synthesizes
+an opt-in `WhosBehindTheMask` stack without creating AWS resources. It has its
+own database, media and web buckets, CloudFront distribution, signing key and
+origin secret. It does not create GitHub deployment roles; the existing workflows
+do not deploy it. Never reuse Santa's database, buckets, or site URL.
+
+Before deploying it, approve the separate AWS costs and review the CDK diff.
+Delegate a separate Route 53 zone for `whosbehindthemask.com`, authenticate
+`signin@whosbehindthemask.com` with SendGrid, and create a separate Secrets
+Manager secret in the deployment account with a name under `whosbehindthemask/`
+and an `apiKey` JSON field. Supply its complete ARN as
+`MaskSendGridSecretArn`, the new zone as `HostedZoneId`, and the regional
+`CloudFrontPrefixListId`. `EnabledSeasonalPacks` defaults to empty; set it to
+`santa` to offer Santa for new Mask parties. Changes require a stack update.
+Deployment and publishing must be deliberately performed separately from Santa.
+
+The Mask frontend currently remains `noindex` and is not published by the
+Santa workflow. Public launch still requires rights and legal/privacy review,
+real-device and email validation, monitoring/alert subscriptions, budget
+decisions, DNS, production SEO, and a deliberate release decision.
+
 ## Validate locally (no AWS credentials needed)
 
 Node.js 24, npm, and Docker are required.

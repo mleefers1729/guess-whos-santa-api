@@ -1,7 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, normalize, sep } from 'node:path';
-import { DeleteObjectsCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { DeleteObjectsCommand, GetObjectCommand, PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/cloudfront-signer';
 import sharp from 'sharp';
 
@@ -11,6 +11,7 @@ export const ALIGNMENT_LIMITS = { x: [-300, 300], y: [-360, 360], zoom: [1, 4] }
 const EYES_SCALE = 2;
 const SKIN = '#f7cfad';
 const formats = new Map([['image/jpeg', 'jpeg'], ['image/png', 'png'], ['image/webp', 'webp']]);
+const eyeKey = /^media\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.webp$/i;
 
 export class ImageError extends Error {}
 
@@ -94,6 +95,12 @@ export function createS3Storage({ region, mediaBucket, revealBucket, publicOrigi
   const s3 = new S3Client({ region });
   const bucketFor = (key) => (key.startsWith('reveals/') ? revealBucket : mediaBucket);
   return {
+    async getEyes(key) {
+      if (typeof key !== 'string' || !eyeKey.test(key)) throw new Error('Invalid eye image key');
+      const { Body } = await s3.send(new GetObjectCommand({ Bucket: mediaBucket, Key: key }));
+      if (!Body) throw new Error('Eye image is missing');
+      return Buffer.from(await Body.transformToByteArray());
+    },
     async put(key, body) {
       await s3.send(new PutObjectCommand({
         Bucket: bucketFor(key), Key: key, Body: body,
@@ -126,6 +133,10 @@ export function createLocalStorage({ directory, secret }) {
   };
   const sign = (key, expires) => createHmac('sha256', secret).update(`${key}\n${expires}`).digest('base64url');
   return {
+    async getEyes(key) {
+      if (typeof key !== 'string' || !eyeKey.test(key)) throw new Error('Invalid eye image key');
+      return readFile(pathFor(key));
+    },
     async put(key, body) {
       const path = pathFor(key);
       await mkdir(dirname(path), { recursive: true, mode: 0o700 });

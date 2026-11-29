@@ -18,7 +18,7 @@ function cookieSettings(secure) {
   return { httpOnly: true, secure, sameSite: 'lax', path: '/' };
 }
 
-export function createSendGridMailer({ apiKey, sender }) {
+export function createSendGridMailer({ apiKey, sender, siteBrand = 'santa' }) {
   if (!apiKey || !sender) return undefined;
   return async ({ email, code }) => {
     const response = await fetch('https://api.sendgrid.com/v3/mail/send', {
@@ -27,14 +27,42 @@ export function createSendGridMailer({ apiKey, sender }) {
       signal: AbortSignal.timeout(10_000),
       body: JSON.stringify({
         personalizations: [{ to: [{ email }] }],
-        from: { email: sender, name: "Santa's Helpers | Guess Who's Santa" },
-        subject: "Your Guess Who's Santa verification code",
+        from: { email: sender, name: siteBrand === 'mask' ? "Who's Behind the Mask" : "Santa's Helpers | Guess Who's Santa" },
+        subject: siteBrand === 'mask' ? "Your Who's Behind the Mask verification code" : "Your Guess Who's Santa verification code",
         content: [{
           type: 'text/plain',
-          value: `Your Guess Who's Santa verification code is:\n\n${code}\n\nSelect these six digits to copy them, then paste them into the sign-in form.\n\nHo ho hello! Santa's helpers are ready to get you back to the merry-making. Enter this code in the browser where you requested it. It expires in 10 minutes and works only in that browser.\n\nKeep this code under your hat. Never share it, even with someone claiming to be Santa's helpers. If you did not request it, you can safely ignore this email.\n\nStay merry,\nSanta's Helpers\nGuess Who's Santa?\nhttps://guesswhossanta.com`,
+          value: siteBrand === 'mask'
+            ? `Your Who's Behind the Mask verification code is:\n\n${code}\n\nSelect these six digits to copy them, then paste them into the sign-in form. Enter this code in the browser where you requested it. It expires in 10 minutes and works only in that browser.\n\nNever share this code, even with someone claiming to be our team. If you did not request it, you can safely ignore this email.\n\nWho's Behind the Mask?`
+            : `Your Guess Who's Santa verification code is:\n\n${code}\n\nSelect these six digits to copy them, then paste them into the sign-in form.\n\nHo ho hello! Santa's helpers are ready to get you back to the merry-making. Enter this code in the browser where you requested it. It expires in 10 minutes and works only in that browser.\n\nKeep this code under your hat. Never share it, even with someone claiming to be Santa's helpers. If you did not request it, you can safely ignore this email.\n\nStay merry,\nSanta's Helpers\nGuess Who's Santa?\nhttps://guesswhossanta.com`,
         }, {
           type: 'text/html',
-          value: `<!doctype html>
+          value: siteBrand === 'mask' ? `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Your Who's Behind the Mask verification code</title></head>
+<body style="margin:0;padding:0;background-color:#f8f6ff;color:#292443;font-family:Arial,Helvetica,sans-serif;">
+  <div style="display:none;max-height:0;overflow:hidden;mso-hide:all;">Your six-digit verification code for Who's Behind the Mask. Expires in 10 minutes.</div>
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background-color:#f8f6ff;">
+    <tr><td align="center" style="padding:32px 16px;">
+      <table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:520px;background-color:#fff;border:1px solid #dcd7eb;border-radius:20px;">
+        <tr><td align="center" style="padding:28px 24px;">
+          <p style="margin:0 0 16px;color:#6337a9;font-size:18px;font-weight:bold;">Who's Behind the Mask?</p>
+          <h1 style="margin:0 0 16px;color:#292443;font-size:30px;line-height:1.2;">Your verification code</h1>
+          <table role="presentation" width="100%" cellpadding="0" cellspacing="0">
+            <tr><td align="center" style="padding:20px 8px;background-color:#ede8f8;border:1px solid #dcd7eb;border-radius:12px;">
+              <p style="margin:0 0 8px;color:#292443;font-size:14px;">Your verification code is:</p>
+              <p style="margin:0;color:#292443;font-family:'Courier New',monospace;font-size:40px;font-weight:bold;letter-spacing:normal;line-height:1.3;cursor:text;-webkit-user-select:all;user-select:all;">${code}</p>
+            </td></tr>
+          </table>
+          <p style="margin:12px 0 0;color:#58546b;font-size:14px;line-height:1.6;">Touch and hold the code, or select the six digits, to copy. Then paste it into the sign-in form.</p>
+          <p style="margin:24px 0 0;font-size:16px;line-height:1.6;">Enter this code in the browser where you requested it. It expires in <strong>10 minutes</strong> and works only in that browser.</p>
+          <p style="margin:24px 0 0;color:#58546b;font-size:12px;line-height:1.6;">Never share this code, even with someone claiming to be our team. If you did not request it, you can safely ignore this email.</p>
+        </td></tr>
+      </table>
+      <p style="margin:20px 0 0;color:#58546b;font-size:12px;">Who's Behind the Mask? &middot; Made for memorable moments.</p>
+    </td></tr>
+  </table>
+</body>
+</html>` : `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Your Guess Who's Santa verification code</title></head>
 <body style="margin:0;padding:0;background-color:#faf7ed;color:#203d32;font-family:Arial,Helvetica,sans-serif;">
@@ -81,7 +109,7 @@ export function createSendGridMailer({ apiKey, sender }) {
   };
 }
 
-export function createAccountAuth({ repository, secureCookies, rateLimitEnabled = true, sendLoginCode }) {
+export function createAccountAuth({ repository, secureCookies, rateLimitEnabled = true, sendLoginCode, siteBrand = 'santa' }) {
   const sessionName = secureCookies ? '__Host-santa-session' : 'santa-session';
   const loginName = secureCookies ? '__Host-santa-login' : 'santa-login';
   const cookie = cookieSettings(secureCookies);
@@ -113,7 +141,7 @@ export function createAccountAuth({ repository, secureCookies, rateLimitEnabled 
     return {
       user: user ?? null,
       parties: rows.map((row) => ({
-        code: row.code, name: row.name ?? defaultPartyName(row.host_name),
+        code: row.code, name: row.name ?? defaultPartyName(row.host_name, siteBrand),
         phase: row.phase, playerId: row.player_id, isHost: row.is_host,
       })),
     };

@@ -25,6 +25,26 @@ TEST_DATABASE_URL=postgres://santa:santa-local-only@127.0.0.1:5432/santa npm tes
 
 ## Game API
 
+Each party stores a disguise pack ID and version. Existing parties and requests
+that omit `pack` on the Santa deployment use Santa version 1. Authenticated party
+state includes `pack: { id, version }`. The Santa deployment only allows Santa
+for new parties and does not add a selector to the Santa site.
+
+The unfinished Mask prototype can use `SITE_BRAND=mask` on a **separate**
+deployment with its own database, media storage, and client origin. It defaults
+new parties to `year-round` version 1 (seven original disguises, defaulting to
+the detective). Set
+`ENABLED_SEASONAL_PACKS=santa` to offer the Santa pack to new Mask parties;
+remove it and restart the API to stop offering it. Existing parties retain
+their pack and remain playable. `GET /api/packs` returns the packs currently
+available to new parties. Other pack IDs and disguises from the wrong pack are
+rejected. The response is `{ packs: [{ id, version, label }] }`; clients must
+support each offered version before allowing a host to create a party. These
+settings do not isolate a shared database; do not point both
+sites at the same database or storage. `SITE_BRAND` also selects the wording
+for API errors, share previews, verification emails, and party notifications.
+Mask remains a prototype and is not ready for launch.
+
 ### Traffic monitor
 
 `/app-monitor` uses the normal email-code sign-in. `GET /api/monitor/stats`
@@ -241,18 +261,29 @@ copied or forwarded, so recipients should keep them private.
 
 ### Social result previews
 
-- `POST /api/parties/:code/share-cards?as=:playerId` accepts one PNG result
-  image up to 8 MiB and returns an unlisted, signed link and its expiration
-  time. The caller must be a party member and the selected player must have
-  revealed. It requires the same-site request header and is limited to 10
-  requests per IP per 15 minutes.
+- `GET /api/capabilities` reports `serverGeneratedShareCards: 1` when this
+  sharing API is installed. Deploy and wait for the entire API rollout before
+  publishing a frontend that requires this capability.
+- `POST /api/parties/:code/share-cards?as=:playerId` creates a card from the
+  server's party snapshot and returns `{url, imageUrl, score, total, expiresAt}`.
+  The caller must be a party member and the selected player must have revealed.
+  It requires the same-site request header and is limited to 10 requests per IP
+  per 15 minutes. Older clients may send one PNG upload up to 8 MiB, but its
+  contents are ignored. Deploy the API before the new frontend.
 - The signed link serves Open Graph metadata so Facebook and other social
-  platforms can display the image preview. The image contains the party
-  leaderboard and only the sharing player's Santa disguise.
-- The link and CDN image are available for 30 days. The image file is normalized
-  as PNG and stored under a random `shares/<uuid>.png` key; an S3 lifecycle
+  platforms can display the image preview. The server-generated image contains
+  the party leaderboard and only the selected player's own eye strip in their
+  disguise, or the default illustration when they have no photo. Cards made
+  before everyone reveals label the leaderboard as scores so far.
+- The link and CDN image are available for 30 days. The generated PNG is stored
+  under a random `shares/<uuid>.png` key; an S3 lifecycle
   rule expires it after 30 days. Social platforms may cache or retain their
   preview longer than the link remains available.
+- The versioned `src/share-artwork.json` is generated from the frontend pack
+  artwork. Whenever pack artwork or versions change, run
+  `node scripts/generate-share-artwork.js ../guess-whos-santa-api/src/share-artwork.json`
+  from the frontend repository, review and deploy the API artifact with the
+  corresponding frontend changes. Existing pack versions must remain available.
 
 ## Hosting foundation
 
@@ -292,7 +323,7 @@ copied or forwarded, so recipients should keep them private.
 | `MEDIA_KEY_PAIR_ID` / `MEDIA_PRIVATE_KEY` | unset | CloudFront public key ID and private PEM for signed URLs; required in production |
 | `LOCAL_MEDIA_DIR` / `LOCAL_MEDIA_SECRET` | `./media` / random | Local photo storage and URL-signing secret when S3 is not configured |
 | `PHOTO_RETENTION_DAYS` | `30` | Party/photo lifetime |
-| `AUTH_EMAIL_FROM` | unset | SendGrid-authenticated email address; required in production. Infrastructure sets `signin@guesswhossanta.com`; emails display as Santa's Helpers \| Guess Who's Santa |
+| `AUTH_EMAIL_FROM` | unset | SendGrid-authenticated email address; required in production. The Santa infrastructure sets `signin@guesswhossanta.com`; the display name follows `SITE_BRAND` |
 | `SENDGRID_API_KEY` | unset | SendGrid key with Mail Send permission; required in production, injected from Secrets Manager in ECS |
 | `AWS_REGION` | `us-east-1` | S3 region |
 | `RATE_LIMIT` | on | Set `off` only for tests |

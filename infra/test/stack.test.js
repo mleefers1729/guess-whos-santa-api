@@ -16,6 +16,47 @@ test('stack synthesis needs no AWS context lookups', () => {
   assert.equal(app.synth().manifest.missing?.length ?? 0, 0);
 });
 
+test('Mask infrastructure is opt-in and uses isolated resources and configuration', () => {
+  const maskApp = new App();
+  const mask = Template.fromStack(new SantaStack(maskApp, 'WhosBehindTheMask', {
+    env: { account: '111111111111', region: 'us-east-1' }, siteBrand: 'mask',
+  }));
+  assert.equal(maskApp.synth().manifest.missing?.length ?? 0, 0);
+  mask.resourceCountIs('AWS::RDS::DBInstance', 1);
+  mask.resourceCountIs('AWS::S3::Bucket', 3);
+  mask.resourceCountIs('AWS::CloudFront::Distribution', 1);
+  mask.resourceCountIs('AWS::IAM::OIDCProvider', 0);
+  mask.hasResourceProperties('AWS::RDS::DBInstance', {
+    DBName: 'maskgame', PubliclyAccessible: false, StorageEncrypted: true, DeletionProtection: true,
+  });
+  mask.hasResourceProperties('AWS::CloudFront::Distribution', {
+    DistributionConfig: { Aliases: ['whosbehindthemask.com'] },
+  });
+  mask.hasResourceProperties('AWS::ECS::TaskDefinition', {
+    ContainerDefinitions: Match.arrayWith([Match.objectLike({
+      Environment: Match.arrayWith([
+        { Name: 'CLIENT_ORIGIN', Value: 'https://whosbehindthemask.com' },
+        { Name: 'SITE_BRAND', Value: 'mask' },
+        { Name: 'ENABLED_SEASONAL_PACKS', Value: { Ref: 'EnabledSeasonalPacks' } },
+        { Name: 'DATABASE_NAME', Value: 'maskgame' },
+        { Name: 'AUTH_EMAIL_FROM', Value: 'signin@whosbehindthemask.com' },
+      ]),
+      Secrets: Match.arrayWith([{
+        Name: 'SENDGRID_API_KEY',
+        ValueFrom: { 'Fn::Join': ['', [{ Ref: 'MaskSendGridSecretArn' }, ':apiKey::']] },
+      }]),
+    })]),
+  });
+  const maskText = JSON.stringify(mask.toJSON());
+  assert.ok(maskText.includes('MaskSendGridSecretArn'));
+  assert.doesNotMatch(maskText, /guesswhossanta\.com|guesswhossanta\/sendgrid-api-key|GitHubFrontendDeploy|GitHubApiDeploy/);
+  const parameters = mask.toJSON().Parameters;
+  assert.equal(parameters.EnabledSeasonalPacks.Default, '');
+  assert.deepEqual(parameters.EnabledSeasonalPacks.AllowedValues, ['', 'santa']);
+  assert.match(parameters.MaskSendGridSecretArn.AllowedPattern, /whosbehindthemask/);
+  assert.throws(() => new SantaStack(new App(), 'Invalid', { siteBrand: 'other' }), /Unsupported site brand/);
+});
+
 test('database is private, encrypted and protected from deletion', () => {
   template.hasResourceProperties('AWS::RDS::DBInstance', {
     PubliclyAccessible: false, StorageEncrypted: true, DeletionProtection: true, BackupRetentionPeriod: 7,

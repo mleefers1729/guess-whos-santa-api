@@ -2,14 +2,27 @@ import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
-import sharp from 'sharp';
 import { ImageError, parseAlignment, photoKeys, processPhoto } from './photos.js';
+import { renderShareCard } from './share-card.js';
 
-const DISGUISES = new Set([
-  'happy', 'surprised', 'curious', 'mischievous', 'chill', 'winky', 'starstruck',
-  // Keep accepting uploads from clients using the previous lineup.
-  'sneezy', 'sleepy', 'grumpy', 'bashful', 'doc', 'dopey',
-]);
+const PACKS = {
+  santa: { 1: {
+    id: 'santa', version: 1, label: 'Santa', defaultDisguise: 'happy',
+    disguises: new Set([
+      'happy', 'surprised', 'curious', 'mischievous', 'chill', 'winky', 'starstruck',
+      // Keep accepting uploads from clients using the previous lineup.
+      'sneezy', 'sleepy', 'grumpy', 'bashful', 'doc', 'dopey',
+    ]),
+  } },
+  'year-round': { 1: {
+    id: 'year-round', version: 1, label: 'Year-Round', defaultDisguise: 'detective',
+    disguises: new Set(['detective', 'headliner', 'inventor', 'host', 'entertainer', 'trailblazer', 'golfer']),
+  } },
+};
+const AVAILABLE_PACKS = {
+  santa: { santa: 1 },
+  mask: { 'year-round': 1, santa: 1 },
+};
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 6;
@@ -55,7 +68,6 @@ function readName(body) {
 }
 
 const PARTY_NAME_MAX = 40;
-const DEFAULT_PARTY_NAME = 'Santa party';
 function readPartyName(value, { optional = false } = {}) {
   const name = typeof value === 'string' ? value.normalize('NFC').replace(/\s+/g, ' ').trim() : '';
   if (!name && optional) return null;
@@ -65,11 +77,31 @@ function readPartyName(value, { optional = false } = {}) {
   return name;
 }
 
+function availablePacks(siteBrand, seasonalPacks) {
+  const versions = AVAILABLE_PACKS[siteBrand];
+  const ids = siteBrand === 'mask' ? ['year-round', ...seasonalPacks] : ['santa'];
+  return ids.map((id) => PACKS[id][versions[id]]);
+}
+
+function readPack(value, siteBrand, seasonalPacks) {
+  const id = value === undefined ? (siteBrand === 'mask' ? 'year-round' : 'santa') : value;
+  const pack = availablePacks(siteBrand, seasonalPacks).find((candidate) => candidate.id === id);
+  if (!pack) throw httpError(400, 'Choose an available disguise pack');
+  return pack;
+}
+
+function storedPack(party) {
+  const versions = Object.hasOwn(PACKS, party.pack_id) ? PACKS[party.pack_id] : null;
+  if (!versions || !Object.hasOwn(versions, party.pack_version)) throw new Error('Unsupported party disguise pack or version');
+  return versions[party.pack_version];
+}
+
 // Unnamed parties store null; members see "<host>’s party", but the public invite never shows the host's name.
-export function defaultPartyName(hostName) {
-  if (!hostName) return DEFAULT_PARTY_NAME;
+export function defaultPartyName(hostName, siteBrand = 'santa') {
+  const fallback = siteBrand === 'mask' ? 'Disguise party' : 'Santa party';
+  if (!hostName) return fallback;
   const full = `${hostName}’s party`;
-  return full.length <= PARTY_NAME_MAX ? full : DEFAULT_PARTY_NAME;
+  return full.length <= PARTY_NAME_MAX ? full : fallback;
 }
 
 function readCode(value) {
@@ -137,7 +169,8 @@ function awardBadges(snapshot, photoOwner, scores) {
   return badges;
 }
 
-export function buildState({ me, party, snapshot, storage, now = Date.now() }) {
+export function buildState({ me, party, snapshot, storage, now = Date.now(), siteBrand = 'santa' }) {
+  const pack = storedPack(party);
   const expiresAt = new Date(Math.floor(now / URL_BUCKET_MS) * URL_BUCKET_MS + URL_TTL_MS);
   const rolls = Math.floor(now / URL_BUCKET_MS);
   const photoOwner = new Map(snapshot.photos.map((photo) => [photo.id, photo.player_id]));
@@ -160,7 +193,7 @@ export function buildState({ me, party, snapshot, storage, now = Date.now() }) {
       }),
       ...(crew.has(player.id) && {
         eyesUrl: photo ? storage.url(photo.eyes_key, expiresAt) : null,
-        disguise: photo?.disguise ?? 'happy',
+        disguise: photo?.disguise ?? pack.defaultDisguise,
         mediaConsent: player.media_consent,
       }),
     };
@@ -168,9 +201,10 @@ export function buildState({ me, party, snapshot, storage, now = Date.now() }) {
   const myPhoto = snapshot.photos.find((photo) => photo.player_id === me.id);
   const state = {
     code: party.code,
-    name: party.name ?? defaultPartyName(snapshot.players.find((player) => player.is_host)?.name),
+    name: party.name ?? defaultPartyName(snapshot.players.find((player) => player.is_host)?.name, siteBrand),
     phase: party.phase,
     version: party.version,
+    pack: { id: party.pack_id, version: party.pack_version },
     me: {
       id: me.id, name: me.name, isHost: me.is_host, hasPhoto: Boolean(myPhoto),
       notificationEmail: snapshot.players.find((player) => player.id === me.id)?.notification_email ?? null,
@@ -202,7 +236,7 @@ export function buildState({ me, party, snapshot, storage, now = Date.now() }) {
       const santas = santaOrder(snapshot.photos, player.id).map((photo, index) => {
         const guesses = snapshot.guesses.filter((guess) => guess.photo_id === photo.id);
         const myGuess = guesses.find((guess) => guess.guesser_id === player.id)?.guessed_player_id ?? null;
-        const common = { id: photo.id, number: index + 1, eyesUrl: storage.url(photo.eyes_key, expiresAt), disguise: photo.disguise ?? 'happy', myGuess };
+        const common = { id: photo.id, number: index + 1, eyesUrl: storage.url(photo.eyes_key, expiresAt), disguise: photo.disguise ?? pack.defaultDisguise, myGuess };
         return revealed ? {
           ...common, faceUrl: storage.url(photo.face_key, expiresAt), playerId: photo.player_id,
           correctCount: guesses.filter((guess) => guess.guessed_player_id === photo.player_id).length,
@@ -214,11 +248,11 @@ export function buildState({ me, party, snapshot, storage, now = Date.now() }) {
     state.santas = state.views[me.id].santas;
     if (state.views[me.id].revealed) state.leaderboard = leaderboard;
   }
-  return { state, etag: `W/"${party.version}-${me.id}-${rolls}"` };
+  return { state, etag: `W/"${party.version}-${party.pack_id}-${party.pack_version}-${me.id}-${rolls}"` };
 }
 
 export function createGameRouter({
-  repository, storage, maxUploadBytes, rateLimitEnabled = true, shareClientOrigin, shareSecret,
+  repository, storage, maxUploadBytes, rateLimitEnabled = true, shareClientOrigin, shareSecret, siteBrand = 'santa', seasonalPacks = [],
 }) {
   const router = express.Router();
   const limiter = (limit, windowMs = 15 * 60 * 1000) => (rateLimitEnabled ? rateLimit({
@@ -268,7 +302,7 @@ export function createGameRouter({
   async function sendState(req, res, status = 200, extra = {}) {
     const party = await repository.findParty(req.me.code);
     const snapshot = await repository.snapshot(req.me.party_id);
-    const { state, etag } = buildState({ me: req.me, party, snapshot, storage });
+    const { state, etag } = buildState({ me: req.me, party, snapshot, storage, siteBrand });
     res.set('ETag', etag);
     // Compared manually: fetch() adds Cache-Control: no-cache to conditional requests, which defeats req.fresh.
     const known = (req.get('if-none-match') ?? '').split(',').map((tag) => tag.trim());
@@ -276,16 +310,25 @@ export function createGameRouter({
     res.status(status).json({ ...state, ...extra });
   }
 
+  router.get('/packs', (_req, res) => {
+    res.json({ packs: availablePacks(siteBrand, seasonalPacks).map(({ id, version, label }) => ({ id, version, label })) });
+  });
+
+  router.get('/capabilities', (_req, res) => {
+    res.json({ serverGeneratedShareCards: 1 });
+  });
+
   router.post('/parties', limiter(20), async (req, res) => {
     if (!req.account) throw httpError(401, 'Sign in with your email to host and save your party');
     const host = newPlayer(readName(req.body), true);
     host.accountId = req.account.id;
     const name = readPartyName(req.body?.partyName, { optional: true });
+    const pack = readPack(req.body?.pack, siteBrand, seasonalPacks);
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const code = newCode();
       try {
-        await repository.createParty({ partyId: randomUUID(), code, name, host });
-        return res.status(201).json({ code, name: name ?? defaultPartyName(host.name), playerId: host.id, account: true });
+        await repository.createParty({ partyId: randomUUID(), code, name, host, pack });
+        return res.status(201).json({ code, name: name ?? defaultPartyName(host.name, siteBrand), playerId: host.id, account: true });
       } catch (error) {
         if (!isUniqueViolation(error)) throw error;
       }
@@ -366,27 +409,35 @@ export function createGameRouter({
     shareUpload.single('image'),
     async (req, res) => {
       if (!req.actor.revealed_at) throw httpError(409, 'Reveal your results before sharing');
-      if (!req.file) throw httpError(400, 'A share image is required');
-
-      let output;
-      try {
-        const image = sharp(req.file.buffer, { limitInputPixels: 20_000_000 });
-        const metadata = await image.metadata();
-        if (metadata.format !== 'png' || (metadata.pages ?? 1) !== 1) throw new Error('Unsupported image content');
-        output = await image.png({ compressionLevel: 9 }).toBuffer();
-      } catch {
-        throw httpError(422, 'The share image must be a valid, single-frame PNG');
-      }
+      const saved = await repository.shareSnapshot(req.me.party_id);
+      if (!saved || !saved.snapshot.players.some((player) => player.id === req.me.id)) throw httpError(404, 'Party not found');
+      const { party, snapshot } = saved;
+      const actor = snapshot.players.find((player) => player.id === req.actor.id);
+      if (!actor?.revealed_at || party.phase === 'lobby') throw httpError(409, 'Reveal your results before sharing');
+      const { state } = buildState({ me: req.me, party, snapshot, storage, siteBrand });
+      const view = state.views[actor.id];
+      if (!view?.revealed) throw httpError(409, 'Reveal your results before sharing');
+      const photo = snapshot.photos.find((item) => item.player_id === actor.id);
+      const eyes = photo ? await storage.getEyes(photo.eyes_key) : null;
+      const result = await renderShareCard({
+        pack: storedPack(party), photo, eyes, actor, partyName: state.name,
+        leaderboard: view.leaderboard, total: view.santas.filter((item) => item.playerId !== actor.id).length,
+        isFinal: party.phase === 'reveal',
+        origin: shareClientOrigin, siteBrand,
+      });
 
       const id = randomUUID();
       const key = `shares/${id}.png`;
       const expiresAt = new Date(Date.now() + SHARE_RETENTION_MS);
-      await storage.put(key, output);
+      await storage.put(key, result.image);
       const expires = Math.floor(expiresAt.getTime() / 1000);
       const shareUrl = new URL(`/api/share-cards/${id}`, shareClientOrigin);
       shareUrl.searchParams.set('expires', String(expires));
       shareUrl.searchParams.set('signature', signShareCard(id, expires));
-      res.status(201).json({ url: shareUrl.href, expiresAt: expiresAt.toISOString() });
+      const imageUrl = storage.read
+        ? new URL(storage.url(key, expiresAt), shareClientOrigin)
+        : new URL(`/${key}`, shareClientOrigin);
+      res.status(201).json({ url: shareUrl.href, imageUrl: imageUrl.href, score: result.score, total: result.total, expiresAt: expiresAt.toISOString() });
     });
 
   router.get('/parties/:code/notification-access', limiter(60), async (req, res) => {
@@ -440,11 +491,15 @@ export function createGameRouter({
   router.put('/parties/:code/photo', limiter(30), authenticate, actor, upload.single('photo'), async (req, res) => {
     if (!req.file) throw httpError(400, 'A photo file is required');
     if (req.me.phase !== 'lobby') throw httpError(409, 'Photos are locked once guessing starts');
-    const { source, shareConsent, disguise = 'happy' } = req.body ?? {};
+    const { source, shareConsent } = req.body ?? {};
     if (!['camera', 'photos'].includes(source) || shareConsent !== 'true') {
       throw httpError(400, 'Photo source and explicit party-sharing consent are required');
     }
-    if (!DISGUISES.has(disguise)) throw httpError(400, 'Choose a valid Santa disguise');
+    const pack = storedPack(await repository.findParty(req.me.code));
+    const disguise = req.body?.disguise ?? pack.defaultDisguise;
+    if (!pack.disguises.has(disguise)) {
+      throw httpError(400, siteBrand !== 'mask' && pack.id === 'santa' ? 'Choose a valid Santa disguise' : 'Choose a valid disguise for this party');
+    }
     if (!req.actor.media_consent[source]?.granted) {
       throw httpError(403, 'Allow this photo source before uploading');
     }
@@ -489,7 +544,7 @@ export function createGameRouter({
     const result = await repository.advance({
       partyId: req.me.party_id, from: 'lobby', to: 'guessing', minimumPhotos: MIN_SANTAS,
     });
-    if (result === 'not-enough-photos') throw httpError(409, `At least ${MIN_SANTAS} Santas need photos to start`);
+    if (result === 'not-enough-photos') throw httpError(409, `At least ${MIN_SANTAS} ${siteBrand === 'mask' ? 'players' : 'Santas'} need photos to start`);
     if (result !== 'advanced') throw httpError(409, 'The game has already started');
     await sendState(req, res);
   });
@@ -504,14 +559,14 @@ export function createGameRouter({
     const guessedPlayerId = readId(req.body?.playerId, 'Pick someone else in this party');
     const result = await repository.addGuess({
       partyId: req.me.party_id, guesserId: req.actor.id,
-      photoId: readId(req.params.photoId, 'Santa not found'), guessedPlayerId,
+      photoId: readId(req.params.photoId, siteBrand === 'mask' ? 'Disguise not found' : 'Santa not found'), guessedPlayerId,
     });
     const errors = {
       closed: [409, 'Guessing is not open'],
-      'missing-photo': [404, 'Santa not found'],
-      'own-photo': [400, "That's you! Guess the other Santas"],
+      'missing-photo': [404, siteBrand === 'mask' ? 'Disguise not found' : 'Santa not found'],
+      'own-photo': [400, siteBrand === 'mask' ? "That's you! Guess the other disguises" : "That's you! Guess the other Santas"],
       'invalid-suspect': [400, 'Pick someone else in this party'],
-      duplicate: [409, 'You already guessed this Santa'],
+      duplicate: [409, siteBrand === 'mask' ? 'You already guessed this disguise' : 'You already guessed this Santa'],
     };
     if (errors[result]) throw httpError(...errors[result]);
     await sendState(req, res);

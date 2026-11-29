@@ -10,6 +10,19 @@ function positiveInteger(value, fallback, name, maximum = Number.MAX_SAFE_INTEGE
 
 export function readConfig(env = process.env) {
   const production = env.NODE_ENV === 'production';
+  const siteBrand = env.SITE_BRAND ?? 'santa';
+  if (!['santa', 'mask'].includes(siteBrand)) {
+    throw new Error('SITE_BRAND must be santa or mask');
+  }
+  const seasonalPacks = env.ENABLED_SEASONAL_PACKS
+    ? env.ENABLED_SEASONAL_PACKS.split(',').map((id) => id.trim())
+    : [];
+  if (seasonalPacks.some((id) => id !== 'santa') || new Set(seasonalPacks).size !== seasonalPacks.length) {
+    throw new Error('ENABLED_SEASONAL_PACKS must contain only supported, unique seasonal pack IDs');
+  }
+  if (siteBrand !== 'mask' && seasonalPacks.length) {
+    throw new Error('ENABLED_SEASONAL_PACKS is only supported for the mask site');
+  }
   if (env.ENABLE_LOCAL_UPLOADS !== undefined && !['true', 'false'].includes(env.ENABLE_LOCAL_UPLOADS)) {
     throw new Error('ENABLE_LOCAL_UPLOADS must be true or false');
   }
@@ -49,6 +62,8 @@ export function readConfig(env = process.env) {
     host: env.HOST ?? '127.0.0.1',
     port: positiveInteger(env.PORT, 3000, 'PORT', 65535),
     clientOrigin,
+    siteBrand,
+    seasonalPacks,
     secureCookies: production || url.protocol === 'https:',
     email: { apiKey: env.SENDGRID_API_KEY, sender: env.AUTH_EMAIL_FROM },
     enableLocalUploads,

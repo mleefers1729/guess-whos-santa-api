@@ -105,31 +105,33 @@ export async function createApp(config = readConfig(), { checkDatabase, reposito
       const escapeAttribute = (value) => String(value).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
       const safeImageUrl = escapeAttribute(imageUrl.href);
       const safePageUrl = escapeAttribute(pageUrl);
+      const brand = config.siteBrand === 'mask' ? "Who's Behind the Mask?" : "Guess Who's Santa?";
+      const disguise = config.siteBrand === 'mask' ? 'disguise' : 'Santa disguise';
       res.set({ 'Cache-Control': 'public, max-age=300', 'X-Robots-Tag': 'noindex, nofollow' }).type('html').send(`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
-<title>Guess Who's Santa? Party leaderboard</title>
-<meta name="description" content="See the party leaderboard and the sharer's Santa disguise.">
+<title>${brand} Party leaderboard</title>
+<meta name="description" content="See the party leaderboard and the sharer's ${disguise}.">
 <meta property="og:type" content="website">
-<meta property="og:title" content="Guess Who's Santa? Party leaderboard">
-<meta property="og:description" content="See the party leaderboard and the sharer's Santa disguise.">
+<meta property="og:title" content="${brand} Party leaderboard">
+<meta property="og:description" content="See the party leaderboard and the sharer's ${disguise}.">
 <meta property="og:url" content="${safePageUrl}">
 <meta property="og:image" content="${safeImageUrl}">
 <meta property="og:image:url" content="${safeImageUrl}">
 <meta property="og:image:secure_url" content="${safeImageUrl}">
 <meta property="og:image:type" content="image/png">
-<meta property="og:image:alt" content="Party leaderboard and the sharer's Santa disguise">
+<meta property="og:image:alt" content="Party leaderboard and the sharer's ${disguise}">
 <meta name="twitter:card" content="summary_large_image">
 </head>
 <body>
 <main>
-<h1>Guess Who's Santa? Party leaderboard</h1>
+<h1>${brand} Party leaderboard</h1>
 <p>This shared results image is available until ${expiresAt.toLocaleDateString('en-US', { timeZone: 'UTC' })}.</p>
-<img src="${safeImageUrl}" alt="Party leaderboard and the sharer's Santa disguise" style="max-width:100%;height:auto">
-<p><a href="${escapeAttribute(config.clientOrigin)}">Play Guess Who's Santa</a></p>
+<img src="${safeImageUrl}" alt="Party leaderboard and the sharer's ${disguise}" style="max-width:100%;height:auto">
+<p><a href="${escapeAttribute(config.clientOrigin)}">Play ${config.siteBrand === 'mask' ? "Who's Behind the Mask" : "Guess Who's Santa"}</a></p>
 </main>
 </body>
 </html>`);
@@ -146,7 +148,7 @@ export async function createApp(config = readConfig(), { checkDatabase, reposito
   }
   if (repository && storage) {
     const accounts = createAccountAuth({
-      repository, secureCookies: config.secureCookies, rateLimitEnabled: config.rateLimitEnabled, sendLoginCode,
+      repository, secureCookies: config.secureCookies, rateLimitEnabled: config.rateLimitEnabled, sendLoginCode, siteBrand: config.siteBrand,
     });
     app.use('/api', accounts.middleware, accounts.router);
     app.use('/api', createMonitorRouter({
@@ -154,7 +156,7 @@ export async function createApp(config = readConfig(), { checkDatabase, reposito
     }));
     app.use('/api', createGameRouter({
       repository, storage, maxUploadBytes: config.maxUploadBytes, rateLimitEnabled: config.rateLimitEnabled,
-      shareClientOrigin: config.clientOrigin, shareSecret,
+      shareClientOrigin: config.clientOrigin, shareSecret, siteBrand: config.siteBrand, seasonalPacks: config.seasonalPacks,
     }));
   }
 

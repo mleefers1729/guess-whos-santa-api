@@ -53,11 +53,14 @@ export class SantaStack extends Stack {
   }
 
   constructor(scope, id, props) {
-    super(scope, id, props);
-    const domain = 'guesswhossanta.com';
+    const { siteBrand = 'santa', ...stackProps } = props;
+    if (!['santa', 'mask'].includes(siteBrand)) throw new Error('Unsupported site brand');
+    super(scope, id, stackProps);
+    const mask = siteBrand === 'mask';
+    const domain = mask ? 'whosbehindthemask.com' : 'guesswhossanta.com';
     const originDomain = `origin.${domain}`;
     const hostedZoneId = new CfnParameter(this, 'HostedZoneId', {
-      description: 'Existing public Route 53 hosted zone for guesswhossanta.com. Delegate the domain to this zone before deployment.',
+      description: `Existing public Route 53 hosted zone for ${domain}. Delegate the domain to this zone before deployment.`,
       allowedPattern: 'Z[A-Z0-9]+',
     });
     const prefixListId = new CfnParameter(this, 'CloudFrontPrefixListId', {
@@ -67,8 +70,18 @@ export class SantaStack extends Stack {
     const zone = route53.HostedZone.fromHostedZoneAttributes(this, 'Zone', {
       hostedZoneId: hostedZoneId.valueAsString, zoneName: domain,
     });
-    const sendGridSecret = secretsmanager.Secret.fromSecretCompleteArn(this, 'SendGridSecret',
-      `arn:${this.partition}:secretsmanager:us-east-2:${this.account}:secret:guesswhossanta/sendgrid-api-key-9mUh3W`);
+    const maskSecretArn = mask && new CfnParameter(this, 'MaskSendGridSecretArn', {
+      description: 'Complete ARN of a separate whosbehindthemask/ SendGrid secret containing the apiKey JSON field.',
+      allowedPattern: 'arn:[^:]+:secretsmanager:[^:]+:[0-9]{12}:secret:whosbehindthemask/[A-Za-z0-9/_+=.@-]+-[A-Za-z0-9]{6}',
+      noEcho: true,
+    });
+    const seasonalPacks = mask && new CfnParameter(this, 'EnabledSeasonalPacks', {
+      description: 'Seasonal packs available to new Mask parties.',
+      type: 'String', default: '', allowedValues: ['', 'santa'],
+    });
+    const sendGridSecret = secretsmanager.Secret.fromSecretCompleteArn(this, 'SendGridSecret', mask
+      ? maskSecretArn.valueAsString
+      : `arn:${this.partition}:secretsmanager:us-east-2:${this.account}:secret:guesswhossanta/sendgrid-api-key-9mUh3W`);
     const viewerCertificate = new acm.Certificate(this, 'ViewerCertificate', {
       domainName: domain, validation: acm.CertificateValidation.fromDns(zone),
     });
@@ -95,8 +108,8 @@ export class SantaStack extends Stack {
       vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_ISOLATED },
       engine: rds.DatabaseInstanceEngine.postgres({ version: rds.PostgresEngineVersion.VER_17 }),
       instanceType: ec2.InstanceType.of(ec2.InstanceClass.T4G, ec2.InstanceSize.MICRO),
-      databaseName: 'santa',
-      credentials: rds.Credentials.fromGeneratedSecret('santa'),
+      databaseName: mask ? 'maskgame' : 'santa',
+      credentials: rds.Credentials.fromGeneratedSecret(mask ? 'maskgame' : 'santa'),
       allocatedStorage: 20,
       maxAllocatedStorage: 100,
       storageType: rds.StorageType.GP3,
@@ -208,9 +221,10 @@ export class SantaStack extends Stack {
         HOST: '0.0.0.0',
         PORT: '3000',
         CLIENT_ORIGIN: `https://${domain}`,
+        ...(mask && { SITE_BRAND: 'mask', ENABLED_SEASONAL_PACKS: seasonalPacks.valueAsString }),
         DATABASE_HOST: db.dbInstanceEndpointAddress,
         DATABASE_PORT: db.dbInstanceEndpointPort,
-        DATABASE_NAME: 'santa',
+        DATABASE_NAME: mask ? 'maskgame' : 'santa',
         DATABASE_CA_FILE: '/app/certs/rds.pem',
         ENABLE_LOCAL_UPLOADS: 'false',
         MEDIA_BUCKET: mediaBucket.bucketName,
@@ -225,7 +239,7 @@ export class SantaStack extends Stack {
         DATABASE_PASSWORD: ecs.Secret.fromSecretsManager(db.secret, 'password'),
         ORIGIN_VERIFY_SECRET: ecs.Secret.fromSecretsManager(originSecret, 'verify'),
         MEDIA_PRIVATE_KEY: ecs.Secret.fromSecretsManager(mediaPrivateKey),
-        SENDGRID_API_KEY: ecs.Secret.fromSecretsManager(sendGridSecret, 'guesswhossanta/sendgrid-api-key'),
+        SENDGRID_API_KEY: ecs.Secret.fromSecretsManager(sendGridSecret, mask ? 'apiKey' : 'guesswhossanta/sendgrid-api-key'),
       },
       logging: ecs.LogDrivers.awsLogs({ logGroup, streamPrefix: 'api' }),
       portMappings: [{ containerPort: 3000 }],
@@ -369,47 +383,51 @@ export class SantaStack extends Stack {
       },
     });
     distribution.node.addDependency(originRecord);
-    const github = new iam.CfnOIDCProvider(this, 'GitHubOidc', {
-      url: 'https://token.actions.githubusercontent.com',
-      clientIdList: ['sts.amazonaws.com'],
-    });
-    const deploymentRole = (id, repository, repositoryId) => new iam.Role(this, id, {
-      assumedBy: new iam.WebIdentityPrincipal(github.ref, {
-        StringEquals: {
-          'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
-          'token.actions.githubusercontent.com:sub': `repo:mleefers1729@55854922/${repository}@${repositoryId}:ref:refs/heads/main`,
-        },
-      }),
-      maxSessionDuration: Duration.hours(1),
-    });
-    const frontendDeploy = deploymentRole('GitHubFrontendDeploy', 'guess-whos-santa', '1471782918');
-    webBucket.grantRead(frontendDeploy);
-    frontendDeploy.addToPolicy(new iam.PolicyStatement({
-      actions: ['s3:PutObject'], resources: [webBucket.arnForObjects('*')],
-    }));
-    frontendDeploy.addToPolicy(new iam.PolicyStatement({
-      actions: ['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation'],
-      resources: [`arn:${this.partition}:cloudfront::${this.account}:distribution/${distribution.distributionId}`],
-    }));
-    const apiDeploy = deploymentRole('GitHubApiDeploy', 'guess-whos-santa-api', '1471785145');
-    for (const role of [frontendDeploy, apiDeploy]) {
-      role.addToPolicy(new iam.PolicyStatement({
-        actions: ['secretsmanager:DescribeSecret'], resources: [sendGridSecret.secretArn],
+    let frontendDeploy;
+    let apiDeploy;
+    if (!mask) {
+      const github = new iam.CfnOIDCProvider(this, 'GitHubOidc', {
+        url: 'https://token.actions.githubusercontent.com',
+        clientIdList: ['sts.amazonaws.com'],
+      });
+      const deploymentRole = (id, repository, repositoryId) => new iam.Role(this, id, {
+        assumedBy: new iam.WebIdentityPrincipal(github.ref, {
+          StringEquals: {
+            'token.actions.githubusercontent.com:aud': 'sts.amazonaws.com',
+            'token.actions.githubusercontent.com:sub': `repo:mleefers1729@55854922/${repository}@${repositoryId}:ref:refs/heads/main`,
+          },
+        }),
+        maxSessionDuration: Duration.hours(1),
+      });
+      frontendDeploy = deploymentRole('GitHubFrontendDeploy', 'guess-whos-santa', '1471782918');
+      webBucket.grantRead(frontendDeploy);
+      frontendDeploy.addToPolicy(new iam.PolicyStatement({
+        actions: ['s3:PutObject'], resources: [webBucket.arnForObjects('*')],
+      }));
+      frontendDeploy.addToPolicy(new iam.PolicyStatement({
+        actions: ['cloudfront:CreateInvalidation', 'cloudfront:GetInvalidation'],
+        resources: [`arn:${this.partition}:cloudfront::${this.account}:distribution/${distribution.distributionId}`],
+      }));
+      apiDeploy = deploymentRole('GitHubApiDeploy', 'guess-whos-santa-api', '1471785145');
+      for (const role of [frontendDeploy, apiDeploy]) {
+        role.addToPolicy(new iam.PolicyStatement({
+          actions: ['secretsmanager:DescribeSecret'], resources: [sendGridSecret.secretArn],
+        }));
+      }
+      apiDeploy.addToPolicy(new iam.PolicyStatement({
+        actions: ['sts:AssumeRole'],
+        resources: ['deploy', 'file-publishing', 'image-publishing', 'lookup'].map((kind) =>
+          `arn:${this.partition}:iam::${this.account}:role/cdk-hnb659fds-${kind}-role-${this.account}-${this.region}`),
+      }));
+      apiDeploy.addToPolicy(new iam.PolicyStatement({
+        actions: ['cloudformation:DescribeStacks'],
+        resources: [this.stackId, `arn:${this.partition}:cloudformation:${this.region}:${this.account}:stack/CDKToolkit/*`],
+      }));
+      apiDeploy.addToPolicy(new iam.PolicyStatement({
+        actions: ['ssm:GetParameter'],
+        resources: [`arn:${this.partition}:ssm:${this.region}:${this.account}:parameter/cdk-bootstrap/hnb659fds/version`],
       }));
     }
-    apiDeploy.addToPolicy(new iam.PolicyStatement({
-      actions: ['sts:AssumeRole'],
-      resources: ['deploy', 'file-publishing', 'image-publishing', 'lookup'].map((kind) =>
-        `arn:${this.partition}:iam::${this.account}:role/cdk-hnb659fds-${kind}-role-${this.account}-${this.region}`),
-    }));
-    apiDeploy.addToPolicy(new iam.PolicyStatement({
-      actions: ['cloudformation:DescribeStacks'],
-      resources: [this.stackId, `arn:${this.partition}:cloudformation:${this.region}:${this.account}:stack/CDKToolkit/*`],
-    }));
-    apiDeploy.addToPolicy(new iam.PolicyStatement({
-      actions: ['ssm:GetParameter'],
-      resources: [`arn:${this.partition}:ssm:${this.region}:${this.account}:parameter/cdk-bootstrap/hnb659fds/version`],
-    }));
     new route53.ARecord(this, 'WebDns', {
       zone, recordName: domain,
       target: route53.RecordTarget.fromAlias(new targets.CloudFrontTarget(distribution)),
@@ -441,8 +459,10 @@ export class SantaStack extends Stack {
       ClusterName: cluster.clusterName,
       ServiceName: service.serviceName,
       DatabaseSecretArn: db.secret.secretArn,
-      GitHubFrontendDeployRoleArn: frontendDeploy.roleArn,
-      GitHubApiDeployRoleArn: apiDeploy.roleArn,
+      ...(!mask && {
+        GitHubFrontendDeployRoleArn: frontendDeploy.roleArn,
+        GitHubApiDeployRoleArn: apiDeploy.roleArn,
+      }),
     })) {
       new CfnOutput(this, name, { value });
     }

@@ -10,7 +10,7 @@ import sharp from 'sharp';
 import { createApp } from '../src/app.js';
 import { readConfig } from '../src/config.js';
 import { createRepository, migrate } from '../src/db.js';
-import { buildState } from '../src/game.js';
+import { buildState, defaultPartyName } from '../src/game.js';
 import { createNotificationWorker } from '../src/notifications.js';
 import { createLocalStorage, createS3Storage, processPhoto } from '../src/photos.js';
 
@@ -116,6 +116,294 @@ async function allowPhotos(call, code, token, as) {
   assert.equal(result.status, 200);
 }
 
+test('migration assigns the Santa pack to existing parties without changing their data', { skip }, async (t) => {
+  const legacySchema = `test_legacy_${randomBytes(6).toString('hex')}`;
+  await admin.query(`CREATE SCHEMA ${legacySchema}`);
+  const legacyPool = new pg.Pool({ connectionString: databaseUrl, options: `-c search_path=${legacySchema}` });
+  t.after(async () => {
+    await legacyPool.end();
+    await admin.query(`DROP SCHEMA ${legacySchema} CASCADE`);
+  });
+  await legacyPool.query(`
+    CREATE TABLE parties (
+      id uuid PRIMARY KEY, code text NOT NULL UNIQUE,
+      phase text NOT NULL DEFAULT 'lobby', version integer NOT NULL DEFAULT 1,
+      created_at timestamptz NOT NULL DEFAULT now(), name text
+    );
+    CREATE TABLE players (
+      id uuid PRIMARY KEY, party_id uuid NOT NULL REFERENCES parties (id) ON DELETE CASCADE,
+      name text NOT NULL, token_hash bytea NOT NULL UNIQUE, is_host boolean NOT NULL DEFAULT false,
+      created_at timestamptz NOT NULL DEFAULT now()
+    );
+    CREATE TABLE photos (
+      id uuid PRIMARY KEY, party_id uuid NOT NULL REFERENCES parties (id) ON DELETE CASCADE,
+      player_id uuid NOT NULL UNIQUE REFERENCES players (id) ON DELETE CASCADE,
+      eyes_key text NOT NULL, face_key text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+    )`);
+  const id = randomUUID();
+  const lobbyId = randomUUID();
+  const playerId = randomUUID();
+  const photoId = randomUUID();
+  const token = randomBytes(32).toString('base64url');
+  const eyesKey = `media/${lobbyId}/${photoId}.webp`;
+  const faceKey = `reveals/${lobbyId}/${photoId}.webp`;
+  await legacyPool.query("INSERT INTO parties (id, code, name, phase, version) VALUES ($1, 'ABCDEF', 'Family', 'guessing', 7)", [id]);
+  await legacyPool.query("INSERT INTO parties (id, code, name) VALUES ($1, 'GHJ234', 'Old party')", [lobbyId]);
+  await legacyPool.query('INSERT INTO players (id, party_id, name, token_hash, is_host) VALUES ($1, $2, $3, $4, true)',
+    [playerId, lobbyId, 'Old host', createHash('sha256').update(token).digest()]);
+  await legacyPool.query('INSERT INTO photos (id, party_id, player_id, eyes_key, face_key) VALUES ($1, $2, $3, $4, $5)',
+    [photoId, lobbyId, playerId, eyesKey, faceKey]);
+
+  await migrate(legacyPool);
+  await migrate(legacyPool);
+  const party = await createRepository(legacyPool).findParty('ABCDEF');
+  assert.deepEqual(
+    { id: party.id, name: party.name, phase: party.phase, version: party.version, pack: party.pack_id, packVersion: party.pack_version },
+    { id, name: 'Family', phase: 'guessing', version: 7, pack: 'santa', packVersion: 1 },
+  );
+  const directory = await mkdtemp(join(tmpdir(), 'santa-legacy-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const storage = createLocalStorage({ directory, secret: 'legacy-test' });
+  const image = await sharp({ create: { width: 420, height: 96, channels: 3, background: 'red' } }).webp().toBuffer();
+  await storage.put(eyesKey, image);
+  const app = await createApp({ ...readConfig({}), rateLimitEnabled: false }, {
+    repository: createRepository(legacyPool), storage,
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const invite = await fetch(`${base}/api/parties/GHJ234/invite`);
+  assert.deepEqual(await invite.json(), { code: 'GHJ234', name: 'Old party', open: true });
+  const stateResponse = await fetch(`${base}/api/parties/GHJ234`, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(stateResponse.status, 200);
+  const state = await stateResponse.json();
+  assert.deepEqual(state.pack, { id: 'santa', version: 1 });
+  assert.equal(state.me.id, playerId);
+  assert.equal(state.players[0].disguise, 'happy');
+  const storedEyes = await fetch(`${base}${state.myEyesUrl}`);
+  assert.deepEqual(Buffer.from(await storedEyes.arrayBuffer()), image);
+  const joinResponse = await fetch(`${base}/api/parties/GHJ234/players`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'New guest' }),
+  });
+  assert.equal(joinResponse.status, 201);
+});
+
+test('new parties persist their Santa pack and reject unavailable packs', { skip }, async (t) => {
+  const { call, createHost } = await serve(t);
+  assert.deepEqual((await call('GET', '/api/packs')).body, { packs: [{ id: 'santa', version: 1, label: 'Santa' }] });
+  for (const pack of [undefined, 'santa']) {
+    const created = await createHost({ name: 'Host', ...(pack && { pack }) });
+    assert.equal(created.status, 201);
+    const state = await call('GET', `/api/parties/${created.body.code}`, { token: created.body.token });
+    assert.deepEqual(state.body.pack, { id: 'santa', version: 1 });
+    const oldEtag = state.headers.get('etag').replace('-santa-1-', '-');
+    assert.equal((await call('GET', `/api/parties/${created.body.code}`, {
+      token: created.body.token, headers: { 'If-None-Match': oldEtag },
+    })).status, 200);
+  }
+  for (const pack of ['missing', 'year-round', '__proto__', null, { id: 'santa' }]) {
+    const response = await createHost({ name: 'Host', pack });
+    assert.equal(response.status, 400);
+    assert.equal(response.body.error, 'Choose an available disguise pack');
+  }
+});
+
+test('disabling a seasonal pack stops new parties without breaking existing parties', { skip }, async (t) => {
+  const enabled = await serve(t, { config: { siteBrand: 'mask', seasonalPacks: ['santa'] } });
+  const disabled = await serve(t, { config: { siteBrand: 'mask', seasonalPacks: [] } });
+  const createdCodes = [];
+  t.after(() => pool.query('DELETE FROM parties WHERE code = ANY($1::text[])', [createdCodes]));
+
+  assert.deepEqual((await enabled.call('GET', '/api/packs')).body, {
+    packs: [{ id: 'year-round', version: 1, label: 'Year-Round' }, { id: 'santa', version: 1, label: 'Santa' }],
+  });
+  assert.deepEqual((await disabled.call('GET', '/api/packs')).body, {
+    packs: [{ id: 'year-round', version: 1, label: 'Year-Round' }],
+  });
+  const host = (await enabled.createHost({ name: 'Host', pack: 'santa' })).body;
+  createdCodes.push(host.code);
+  assert.equal((await disabled.createHost({ name: 'Host', pack: 'santa' })).status, 400);
+  assert.deepEqual((await disabled.call('GET', `/api/parties/${host.code}`, { token: host.token })).body.pack, {
+    id: 'santa', version: 1,
+  });
+  await allowPhotos(disabled.call, host.code, host.token);
+  const upload = await disabled.call('PUT', `/api/parties/${host.code}/photo`, {
+    token: host.token, body: photoForm(await photo('red'), { disguise: 'happy' }),
+  });
+  assert.equal(upload.status, 201);
+  assert.equal(upload.body.players.find((player) => player.id === host.playerId).disguise, 'happy');
+});
+
+test('Mask parties retain their selected pack through uploading, guessing, and reveal', { skip }, async (t) => {
+  const { base, call, createHost } = await serve(t, { config: { siteBrand: 'mask', seasonalPacks: ['santa'] } });
+  const createdCodes = [];
+  t.after(() => pool.query('DELETE FROM parties WHERE code = ANY($1::text[])', [createdCodes]));
+  const defaultParty = await createHost({ name: 'Default host' });
+  createdCodes.push(defaultParty.body.code);
+  assert.deepEqual((await call('GET', `/api/parties/${defaultParty.body.code}`, {
+    token: defaultParty.body.token,
+  })).body.pack, { id: 'year-round', version: 1 });
+  const seasonalParty = await createHost({ name: 'Santa host', pack: 'santa' });
+  createdCodes.push(seasonalParty.body.code);
+  assert.deepEqual((await call('GET', `/api/parties/${seasonalParty.body.code}`, {
+    token: seasonalParty.body.token,
+  })).body.pack, { id: 'santa', version: 1 });
+
+  const host = (await createHost({ name: 'Host', pack: 'year-round' })).body;
+  createdCodes.push(host.code);
+  const guest = (await call('POST', `/api/parties/${host.code}/players`, { json: { name: 'Guest' } })).body;
+  for (const player of [host, guest]) await allowPhotos(call, host.code, player.token);
+  const noPhoto = (await call('GET', `/api/parties/${host.code}`, { token: host.token })).body;
+  assert.equal(noPhoto.players.find((player) => player.id === host.playerId).disguise, 'detective');
+  assert.equal((await call('POST', `/api/parties/${host.code}/start`, { token: host.token })).body.error, 'At least 2 players need photos to start');
+  assert.equal((await call('PUT', `/api/parties/${host.code}/photo`, {
+    token: host.token, body: photoForm(await photo('red'), { disguise: 'happy' }),
+  })).body.error, 'Choose a valid disguise for this party');
+  await allowPhotos(call, seasonalParty.body.code, seasonalParty.body.token);
+  assert.equal((await call('PUT', `/api/parties/${seasonalParty.body.code}/photo`, {
+    token: seasonalParty.body.token, body: photoForm(await photo('red'), { disguise: 'detective' }),
+  })).body.error, 'Choose a valid disguise for this party');
+
+  for (const disguise of ['headliner', 'inventor', 'host', 'entertainer', 'golfer', 'trailblazer']) {
+    const uploaded = await call('PUT', `/api/parties/${host.code}/photo`, {
+      token: host.token, body: photoForm(await photo('red'), { disguise }),
+    });
+    assert.equal(uploaded.status, 201);
+    assert.equal(uploaded.body.players.find((player) => player.id === host.playerId).disguise, disguise);
+  }
+  for (const [player, color, disguise] of [[host, 'red', 'trailblazer'], [guest, 'blue', 'golfer']]) {
+    const uploaded = await call('PUT', `/api/parties/${host.code}/photo`, {
+      token: player.token, body: photoForm(await photo(color), { disguise }),
+    });
+    assert.equal(uploaded.status, 201);
+  }
+  assert.equal((await call('POST', `/api/parties/${host.code}/start`, { token: host.token })).status, 200);
+  const guessing = (await call('GET', `/api/parties/${host.code}`, { token: guest.token })).body;
+  assert.deepEqual(guessing.pack, { id: 'year-round', version: 1 });
+  assert.deepEqual(new Set(guessing.santas.map((item) => item.disguise)), new Set(['trailblazer', 'golfer']));
+  assert.ok(guessing.santas.every((disguise) => !disguise.faceUrl && !disguise.playerId));
+  assert.ok(!JSON.stringify(guessing).includes('reveals/'));
+  const eyes = await fetch(base + guessing.santas[0].eyesUrl);
+  assert.equal(eyes.status, 200);
+  assert.deepEqual(await sharp(Buffer.from(await eyes.arrayBuffer())).metadata().then(({ width, height }) => [width, height]), [420, 96]);
+
+  const target = guessing.santas.find((disguise) => !disguise.isMine);
+  const own = guessing.santas.find((disguise) => disguise.isMine);
+  assert.equal((await call('PUT', `/api/parties/${host.code}/guesses/not-an-id`, {
+    token: guest.token, json: { playerId: host.playerId },
+  })).body.error, 'Disguise not found');
+  assert.equal((await call('PUT', `/api/parties/${host.code}/guesses/${own.id}`, {
+    token: guest.token, json: { playerId: host.playerId },
+  })).body.error, "That's you! Guess the other disguises");
+  assert.equal((await call('PUT', `/api/parties/${host.code}/guesses/${target.id}`, {
+    token: guest.token, json: { playerId: host.playerId },
+  })).status, 200);
+  assert.equal((await call('PUT', `/api/parties/${host.code}/guesses/${target.id}`, {
+    token: guest.token, json: { playerId: host.playerId },
+  })).body.error, 'You already guessed this disguise');
+  const revealed = (await call('POST', `/api/parties/${host.code}/reveal`, { token: guest.token })).body;
+  assert.equal(revealed.santas.find((disguise) => disguise.playerId === host.playerId).disguise, 'trailblazer');
+  assert.equal(revealed.leaderboard.find((player) => player.playerId === guest.playerId).score, 1);
+});
+
+test('fallback party names match the site without exposing a host name', () => {
+  assert.equal(defaultPartyName(null), 'Santa party');
+  assert.equal(defaultPartyName(null, 'mask'), 'Disguise party');
+  assert.equal(defaultPartyName('Alex', 'mask'), 'Alex’s party');
+  assert.equal(defaultPartyName('a'.repeat(40), 'mask'), 'Disguise party');
+});
+
+test('sharing requires reveal and works for account, guest, notification, and managed players', { skip }, async (t) => {
+  const { base, call, createHost } = await serve(t, { config: { siteBrand: 'mask' } });
+  const host = (await createHost({ name: 'Host' })).body;
+  const { code } = host;
+  t.after(() => pool.query('DELETE FROM parties WHERE code = $1', [code]));
+  const guest = (await call('POST', `/api/parties/${code}/players`, { json: { name: 'Guest' } })).body;
+  const child = await call('POST', `/api/parties/${code}/added-players`, { token: host.token, json: { name: 'Child' } });
+  assert.equal(child.status, 201);
+  const childId = child.body.players.find((player) => player.name === 'Child').id;
+  for (const [player, color] of [[host, '#00ff00'], [guest, '#ff00ff']]) {
+    await allowPhotos(call, code, player.token);
+    assert.equal((await call('PUT', `/api/parties/${code}/photo`, {
+      token: player.token, body: photoForm(await photo(color), { disguise: 'detective' }),
+    })).status, 201);
+  }
+  assert.equal((await call('POST', `/api/parties/${code}/start`, { token: host.token })).status, 200);
+  const notificationToken = randomBytes(32).toString('base64url');
+  await pool.query('INSERT INTO notification_links (token_hash, player_id) VALUES ($1, $2)',
+    [createHash('sha256').update(notificationToken).digest(), guest.playerId]);
+  const image = await sharp({ create: { width: 10, height: 10, channels: 3, background: '#292443' } }).png().toBuffer();
+  const publish = (token, as) => {
+    const body = new FormData();
+    body.append('image', new Blob([image], { type: 'image/png' }), 'result.png');
+    return call('POST', `/api/parties/${code}/share-cards${as ? `?as=${as}` : ''}`, { token, body });
+  };
+  for (const [token, as] of [[host.token], [guest.token], [notificationToken], [host.token, childId]]) {
+    assert.equal((await publish(token, as)).status, 409);
+  }
+  assert.equal((await publish(host.token, guest.playerId)).status, 404);
+  const guessing = (await call('GET', `/api/parties/${code}`, { token: guest.token })).body;
+  const target = guessing.santas.find((item) => !item.isMine);
+  assert.equal((await call('PUT', `/api/parties/${code}/guesses/${target.id}`, {
+    token: guest.token, json: { playerId: host.playerId },
+  })).status, 200);
+  for (const [token, as] of [[host.token], [guest.token], [host.token, childId]]) {
+    assert.equal((await call('POST', `/api/parties/${code}/reveal${as ? `?as=${as}` : ''}`, { token })).status, 200);
+  }
+  for (const [token, as, expectedColor] of [[host.token, undefined, 'green'], [guest.token, undefined, 'pink'], [notificationToken, undefined, 'pink'], [host.token, childId, 'none']]) {
+    const result = await publish(token, as);
+    assert.equal(result.status, 201);
+    const url = new URL(result.body.imageUrl);
+    const response = await fetch(`${base}${url.pathname}${url.search}`);
+    assert.equal(response.status, 200);
+    const { data, info } = await sharp(Buffer.from(await response.arrayBuffer())).extract({ left: 84, top: 112, width: 330, height: 386 }).raw().toBuffer({ resolveWithObject: true });
+    const counts = { green: 0, pink: 0 };
+    for (let i = 0; i < data.length; i += info.channels) {
+      if (data[i] < 60 && data[i + 1] > 200 && data[i + 2] < 60) counts.green += 1;
+      if (data[i] > 200 && data[i + 1] < 60 && data[i + 2] > 200) counts.pink += 1;
+    }
+    assert.equal(counts.green > 100, expectedColor === 'green');
+    assert.equal(counts.pink > 100, expectedColor === 'pink');
+  }
+
+  const partyId = (await pool.query('SELECT id FROM parties WHERE code = $1', [code])).rows[0].id;
+  let signalRead;
+  let resumeRead;
+  const started = new Promise((resolve) => { signalRead = resolve; });
+  const resume = new Promise((resolve) => { resumeRead = resolve; });
+  const delayedPool = {
+    async connect() {
+      const client = await pool.connect();
+      let partyRead = false;
+      return {
+        async query(sql, ...args) {
+          if (partyRead && !['COMMIT', 'ROLLBACK'].includes(sql)) {
+            signalRead();
+            await resume;
+          }
+          const result = await client.query(sql, ...args);
+          if (sql.includes('SELECT id, code, name, phase, version, pack_id, pack_version FROM parties')) partyRead = true;
+          return result;
+        },
+        release: () => client.release(),
+      };
+    },
+  };
+  const reading = createRepository(delayedPool).shareSnapshot(partyId);
+  await started;
+  try {
+    assert.equal((await call('POST', `/api/parties/${code}/reopen-submissions`, { token: host.token })).status, 200);
+  } finally {
+    resumeRead();
+  }
+  const consistent = await reading;
+  assert.equal(consistent.party.phase, 'reveal');
+  assert.ok(consistent.snapshot.players.every((player) => player.revealed_at));
+  assert.equal(consistent.snapshot.guesses.length, 1);
+  assert.equal((await createRepository(pool).shareSnapshot(partyId)).party.phase, 'lobby');
+});
+
 test('each managed player gets a stable shuffled order and their own reveal', () => {
   const players = Array.from({ length: 10 }, (_, i) => ({
     id: `player-${i}`, name: `Player ${i}`, is_host: i === 0,
@@ -126,7 +414,7 @@ test('each managed player gets a stable shuffled order and their own reveal', ()
     ...(i === 0 && { disguise: 'sneezy' }),
   }));
   const args = {
-    me: players[0], party: { code: 'ABCDEF', phase: 'guessing', version: 1 },
+    me: players[0], party: { code: 'ABCDEF', phase: 'guessing', version: 1, pack_id: 'santa', pack_version: 1 },
     snapshot: { players, photos, guesses: [] }, storage: { url: (key) => key }, now: 0,
   };
   const state = buildState(args).state;
@@ -161,7 +449,7 @@ test('final badges compare complete guessing speeds and reward accurate guesses 
     guess('C', 'A', 'B', 0), guess('C', 'B', 'A', 10),
     guess('D', 'A', 'C', 0), guess('D', 'B', 'B', 1),
   ];
-  const args = { me: players[0], party: { code: 'ABCDEF', phase: 'reveal', version: 1 },
+  const args = { me: players[0], party: { code: 'ABCDEF', phase: 'reveal', version: 1, pack_id: 'santa', pack_version: 1 },
     snapshot: { players, photos, guesses }, storage: { url: (key) => key }, now: 0 };
   const state = buildState(args).state;
   const badges = Object.fromEntries(state.leaderboard.map((row) => [row.playerId, row.badges]));
@@ -196,7 +484,7 @@ test('badges handle tied or insufficient results without inventing awards', () =
     guesser_id: guesser, photo_id: `photo-${photo}`, guessed_player_id: choice,
     created_at: new Date(seconds * 1000),
   });
-  const args = { me: players[0], party: { code: 'ABCDEF', phase: 'reveal', version: 1 },
+  const args = { me: players[0], party: { code: 'ABCDEF', phase: 'reveal', version: 1, pack_id: 'santa', pack_version: 1 },
     snapshot: { players, photos, guesses: [guess('A', 'B', 'C', 0), guess('B', 'A', 'C', 0)] },
     storage: { url: (key) => key }, now: 0 };
   let badges = Object.fromEntries(buildState(args).state.leaderboard.map((row) => [row.playerId, row.badges]));

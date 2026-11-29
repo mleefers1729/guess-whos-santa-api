@@ -146,10 +146,16 @@ test('unknown routes and malformed JSON return JSON errors', async () => {
 test('configuration validates ports, upload limits, and exact client origins', () => {
   assert.equal(readConfig({}).port, 3000);
   assert.equal(readConfig({ PORT: '4567' }).port, 4567);
+  assert.equal(readConfig({}).siteBrand, 'santa');
+  assert.equal(readConfig({ SITE_BRAND: 'mask' }).siteBrand, 'mask');
+  assert.deepEqual(readConfig({ SITE_BRAND: 'mask', ENABLED_SEASONAL_PACKS: 'santa' }).seasonalPacks, ['santa']);
   for (const env of [
     { PORT: '0' }, { PORT: '65536' }, { PORT: 'abc' },
     { MAX_UPLOAD_BYTES: '-1' }, { MAX_UPLOAD_BYTES: '1.5' },
     { CLIENT_ORIGIN: '*' }, { CLIENT_ORIGIN: 'https://example.com/path' },
+    { SITE_BRAND: 'other' },
+    { ENABLED_SEASONAL_PACKS: 'santa' }, { SITE_BRAND: 'mask', ENABLED_SEASONAL_PACKS: 'unknown' },
+    { SITE_BRAND: 'mask', ENABLED_SEASONAL_PACKS: 'santa,santa' },
   ]) {
     assert.throws(() => readConfig(env));
   }
@@ -186,20 +192,25 @@ test('uploads are rate limited with a JSON error', async (t) => {
   assert.deepEqual(await response.json(), { error: 'Too many uploads; try again later' });
 });
 
-test('share cards publish a signed, expiring social preview with a public image', async (t) => {
+for (const siteBrand of ['santa', 'mask']) test(`${siteBrand} share cards publish a signed, expiring branded social preview`, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), 'santa-share-'));
   const storage = createLocalStorage({ directory, secret: 'share-test-secret' });
   const playerId = '123e4567-e89b-42d3-a456-426614174000';
   const token = 'party-share-test-token-123456789';
   const tokenHash = createHash('sha256').update(token).digest();
-  const player = { id: playerId, code: 'ABC234', party_id: 'party-id', phase: 'guessing', revealed_at: new Date() };
+  const player = { id: playerId, name: 'Player', is_host: true, code: 'ABC234', party_id: 'party-id', phase: 'guessing', revealed_at: new Date() };
+  let snapshotRevealed = true;
   const repository = {
     findNotificationPlayer: async () => null,
     findPlayer: async (code, hash) => code === player.code && hash.equals(tokenHash) ? player : null,
     findAddedPlayer: async () => null,
+    shareSnapshot: async () => ({
+      party: { code: player.code, name: 'Friends', phase: 'guessing', version: 1, pack_id: 'santa', pack_version: 1 },
+      snapshot: { players: [{ ...player, revealed_at: snapshotRevealed ? player.revealed_at : null }], photos: [], guesses: [], submissions: [] },
+    }),
   };
   const app = await createApp({
-    ...readConfig({ CLIENT_ORIGIN: 'https://guesswhosanta.example' }),
+    ...readConfig({ CLIENT_ORIGIN: 'https://game.example', SITE_BRAND: siteBrand }),
     rateLimitEnabled: false,
   }, { storage, repository });
   const instance = app.listen(0, '127.0.0.1');
@@ -216,6 +227,10 @@ test('share cards publish a signed, expiring social preview with a public image'
   body.append('image', new Blob([image], { type: 'image/png' }), 'leaderboard.png');
   const path = `/api/parties/${player.code}/share-cards?as=${playerId}`;
   const baseUrl = `http://127.0.0.1:${instance.address().port}`;
+  const capabilities = await fetch(`${baseUrl}/api/capabilities`);
+  assert.equal(capabilities.status, 200);
+  assert.match(capabilities.headers.get('cache-control'), /no-store/);
+  assert.deepEqual(await capabilities.json(), { serverGeneratedShareCards: 1 });
   assert.equal((await fetch(`${baseUrl}${path}`, { method: 'POST' })).status, 401);
   assert.equal((await fetch(`${baseUrl}${path}`, {
     method: 'POST',
@@ -229,6 +244,8 @@ test('share cards publish a signed, expiring social preview with a public image'
   assert.equal(response.status, 201);
   const result = await response.json();
   assert.ok(Date.parse(result.expiresAt) > Date.now() + 29 * 24 * 60 * 60 * 1000);
+  assert.equal(result.score, 0);
+  assert.equal(result.total, 0);
 
   const shareUrl = new URL(result.url);
   const page = await fetch(`${baseUrl}${shareUrl.pathname}${shareUrl.search}`);
@@ -237,12 +254,32 @@ test('share cards publish a signed, expiring social preview with a public image'
   const html = await page.text();
   assert.match(html, /property="og:title"/);
   assert.match(html, /property="og:image"/);
+  assert.match(html, siteBrand === 'mask' ? /Who's Behind the Mask\? Party leaderboard/ : /Guess Who's Santa\? Party leaderboard/);
+  assert.match(html, siteBrand === 'mask' ? /sharer's disguise/ : /sharer's Santa disguise/);
+  if (siteBrand === 'mask') assert.doesNotMatch(html, /Santa/);
   const imageUrl = new URL(html.match(/property="og:image" content="([^"]+)"/)[1].replaceAll('&amp;', '&'));
   const sharedImage = await fetch(`${baseUrl}${imageUrl.pathname}${imageUrl.search}`);
   assert.equal(sharedImage.status, 200);
   assert.equal(sharedImage.headers.get('content-type'), 'image/png');
-  assert.equal(await sharp(Buffer.from(await sharedImage.arrayBuffer())).metadata().then(({ format }) => format), 'png');
+  const metadata = await sharp(Buffer.from(await sharedImage.arrayBuffer())).metadata();
+  assert.deepEqual({ format: metadata.format, width: metadata.width, height: metadata.height }, { format: 'png', width: 1200, height: 758 });
+  assert.equal(new URL(result.imageUrl).href, imageUrl.href);
 
+  const bodyless = await fetch(`${baseUrl}${path}`, {
+    method: 'POST', headers: { 'X-Santa-Request': '1', Authorization: `Bearer ${token}` },
+  });
+  assert.equal(bodyless.status, 201);
+  const bodylessResult = await bodyless.json();
+  const bodylessUrl = new URL(bodylessResult.imageUrl);
+  const withoutUpload = Buffer.from(await (await fetch(`${baseUrl}${bodylessUrl.pathname}${bodylessUrl.search}`)).arrayBuffer());
+  const withUpload = Buffer.from(await (await fetch(`${baseUrl}${imageUrl.pathname}${imageUrl.search}`)).arrayBuffer());
+  assert.deepEqual(withUpload, withoutUpload, 'the legacy client image must not affect published output');
+
+  snapshotRevealed = false;
+  assert.equal((await fetch(`${baseUrl}${path}`, {
+    method: 'POST', headers: { 'X-Santa-Request': '1', Authorization: `Bearer ${token}` },
+  })).status, 409);
+  snapshotRevealed = true;
   player.revealed_at = null;
   const unrevealedBody = new FormData();
   unrevealedBody.append('image', new Blob([image], { type: 'image/png' }), 'leaderboard.png');

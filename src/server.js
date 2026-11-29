@@ -33,8 +33,8 @@ if (pool) {
   await cleanup();
   cleanupTimer = setInterval(cleanup, 60 * 60 * 1000).unref();
   const notifications = createNotificationWorker({
-    repository, sendGuessEmail: createGuessMailer(config.email),
-    sendSubmissionEmail: createSubmissionMailer(config.email), clientOrigin: config.clientOrigin,
+    repository, sendGuessEmail: createGuessMailer({ ...config.email, siteBrand: config.siteBrand }),
+    sendSubmissionEmail: createSubmissionMailer({ ...config.email, siteBrand: config.siteBrand }), clientOrigin: config.clientOrigin,
   });
   const runNotifications = () => notifications.run().catch((error) => console.error('Notification worker failed', error));
   notificationTimer = setInterval(runNotifications, 5000).unref();
@@ -51,7 +51,7 @@ const app = await createApp(config, {
   checkDatabase: pool ? () => pool.query('SELECT 1') : undefined,
   repository,
   storage,
-  sendLoginCode: createSendGridMailer(config.email),
+  sendLoginCode: createSendGridMailer({ ...config.email, siteBrand: config.siteBrand }),
 });
 const server = app.listen(config.port, config.host, () => {
   console.log(`Guess Who's Santa API listening on http://${config.host}:${config.port}`);

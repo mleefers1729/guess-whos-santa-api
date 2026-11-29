@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS parties (
 );
 CREATE INDEX IF NOT EXISTS parties_created_at_idx ON parties (created_at);
 ALTER TABLE parties ADD COLUMN IF NOT EXISTS name text;
+ALTER TABLE parties ADD COLUMN IF NOT EXISTS pack_id text NOT NULL DEFAULT 'santa';
+ALTER TABLE parties ADD COLUMN IF NOT EXISTS pack_version integer NOT NULL DEFAULT 1;
 CREATE TABLE IF NOT EXISTS players (
   id uuid PRIMARY KEY,
   party_id uuid NOT NULL REFERENCES parties (id) ON DELETE CASCADE,
@@ -222,6 +224,35 @@ export async function transaction(pool, work) {
   }
 }
 
+async function gameSnapshot(database, partyId, sequential = false) {
+  const queries = [
+    `SELECT pl.id, pl.name, pl.is_host, pl.added_by, pl.media_consent, pl.revealed_at,
+      coalesce(pl.notification_email, a.email) AS notification_email, n.status AS notification_status,
+      n.attempts AS notification_attempts
+      FROM players pl LEFT JOIN accounts a ON a.id = pl.account_id
+      LEFT JOIN guess_notifications n ON n.player_id = pl.id
+      WHERE pl.party_id = $1 ORDER BY pl.created_at, pl.id`,
+    'SELECT id, player_id, eyes_key, face_key, disguise FROM photos WHERE party_id = $1 ORDER BY id',
+    `
+      SELECT g.guesser_id, g.photo_id, g.guessed_player_id, g.created_at
+      FROM guesses g JOIN photos ph ON ph.id = g.photo_id
+      WHERE ph.party_id = $1`,
+    `
+      SELECT n.player_id, pl.name, n.created_at, n.status, n.attempts
+      FROM submission_notifications n JOIN players pl ON pl.id = n.player_id
+      WHERE pl.party_id = $1 AND n.seen_at IS NULL ORDER BY n.created_at DESC, n.player_id`,
+  ];
+  let results;
+  if (sequential) {
+    results = [];
+    for (const query of queries) results.push(await database.query(query, [partyId]));
+  } else {
+    results = await Promise.all(queries.map((query) => database.query(query, [partyId])));
+  }
+  const [players, photos, guesses, submissions] = results;
+  return { players: players.rows, photos: photos.rows, guesses: guesses.rows, submissions: submissions.rows };
+}
+
 export function createRepository(pool, { retentionDays = 30 } = {}) {
   return {
     ...createAccountRepository(pool, retentionDays),
@@ -319,9 +350,12 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
       return rows[0];
     },
 
-    async createParty({ partyId, code, name, host }) {
+    async createParty({ partyId, code, name, host, pack }) {
       return transaction(pool, async (client) => {
-        await client.query('INSERT INTO parties (id, code, name) VALUES ($1, $2, $3)', [partyId, code, name]);
+        await client.query(
+          'INSERT INTO parties (id, code, name, pack_id, pack_version) VALUES ($1, $2, $3, $4, $5)',
+          [partyId, code, name, pack.id, pack.version],
+        );
         await client.query(
           'INSERT INTO players (id, party_id, name, token_hash, is_host, account_id) VALUES ($1, $2, $3, $4, true, $5)',
           [host.id, partyId, host.name, host.tokenHash, host.accountId],
@@ -331,7 +365,7 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
 
     async findPlayer(code, tokenHash) {
       const { rows } = await pool.query(`
-        SELECT pl.id, pl.name, pl.is_host, pl.media_consent, pl.account_id, pa.id AS party_id, pa.code, pa.phase, pa.version
+        SELECT pl.id, pl.name, pl.is_host, pl.media_consent, pl.account_id, pl.revealed_at, pa.id AS party_id, pa.code, pa.phase, pa.version
         FROM players pl JOIN parties pa ON pa.id = pl.party_id
         WHERE pa.code = $1 AND pl.token_hash = $2
           AND pa.created_at > now() - make_interval(days => $3)`, [code, tokenHash, retentionDays]);
@@ -340,7 +374,7 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
 
     async findParty(code) {
       const { rows } = await pool.query(`
-        SELECT id, code, name, phase, version FROM parties
+        SELECT id, code, name, phase, version, pack_id, pack_version FROM parties
         WHERE code = $1 AND created_at > now() - make_interval(days => $2)`, [code, retentionDays]);
       return rows[0];
     },
@@ -364,24 +398,18 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
     },
 
     async snapshot(partyId) {
-      const [players, photos, guesses, submissions] = await Promise.all([
-        pool.query(`SELECT pl.id, pl.name, pl.is_host, pl.added_by, pl.media_consent, pl.revealed_at,
-          coalesce(pl.notification_email, a.email) AS notification_email, n.status AS notification_status,
-          n.attempts AS notification_attempts
-          FROM players pl LEFT JOIN accounts a ON a.id = pl.account_id
-          LEFT JOIN guess_notifications n ON n.player_id = pl.id
-          WHERE pl.party_id = $1 ORDER BY pl.created_at, pl.id`, [partyId]),
-        pool.query('SELECT id, player_id, eyes_key, face_key, disguise FROM photos WHERE party_id = $1 ORDER BY id', [partyId]),
-        pool.query(`
-          SELECT g.guesser_id, g.photo_id, g.guessed_player_id, g.created_at
-          FROM guesses g JOIN photos ph ON ph.id = g.photo_id
-          WHERE ph.party_id = $1`, [partyId]),
-        pool.query(`
-          SELECT n.player_id, pl.name, n.created_at, n.status, n.attempts
-          FROM submission_notifications n JOIN players pl ON pl.id = n.player_id
-          WHERE pl.party_id = $1 AND n.seen_at IS NULL ORDER BY n.created_at DESC, n.player_id`, [partyId]),
-      ]);
-      return { players: players.rows, photos: photos.rows, guesses: guesses.rows, submissions: submissions.rows };
+      return gameSnapshot(pool, partyId);
+    },
+
+    async shareSnapshot(partyId) {
+      return transaction(pool, async (client) => {
+        await client.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY');
+        const { rows } = await client.query(`
+          SELECT id, code, name, phase, version, pack_id, pack_version FROM parties
+          WHERE id = $1 AND created_at > now() - make_interval(days => $2)`, [partyId, retentionDays]);
+        if (!rows[0]) return null;
+        return { party: rows[0], snapshot: await gameSnapshot(client, partyId, true) };
+      });
     },
 
     async markSubmissionsSeen({ partyId, playerIds }) {
@@ -401,7 +429,7 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
 
     async findAddedPlayer({ partyId, addedBy, playerId }) {
       const { rows } = await pool.query(
-        'SELECT id, name, is_host, media_consent FROM players WHERE id = $1 AND party_id = $2 AND added_by = $3',
+        'SELECT id, name, is_host, media_consent, revealed_at FROM players WHERE id = $1 AND party_id = $2 AND added_by = $3',
         [playerId, partyId, addedBy]);
       return rows[0];
     },
@@ -531,7 +559,7 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
 
     async findNotificationPlayer(code, tokenHash) {
       const { rows } = await pool.query(`
-        SELECT pl.id, pl.name, pl.is_host, pl.media_consent, pl.account_id,
+        SELECT pl.id, pl.name, pl.is_host, pl.media_consent, pl.account_id, pl.revealed_at,
           pa.id AS party_id, pa.code, pa.phase, pa.version
         FROM notification_links nl JOIN players pl ON pl.id = nl.player_id
         JOIN parties pa ON pa.id = pl.party_id
@@ -772,7 +800,7 @@ function createAccountRepository(pool, retentionDays) {
 
     async findAccountPlayer(code, accountId) {
       const { rows } = await pool.query(`
-        SELECT pl.id, pl.name, pl.is_host, pl.media_consent, pl.account_id,
+        SELECT pl.id, pl.name, pl.is_host, pl.media_consent, pl.account_id, pl.revealed_at,
           pa.id AS party_id, pa.code, pa.phase, pa.version
         FROM players pl JOIN parties pa ON pa.id = pl.party_id
         WHERE pa.code = $1 AND pl.account_id = $2
