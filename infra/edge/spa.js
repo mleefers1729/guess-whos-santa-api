@@ -4,8 +4,10 @@ function handler(event) {
   if (path === '/api' || path === '/media' || path === '/reveals') {
     return { statusCode: 404, statusDescription: 'Not Found' };
   }
-  if (path === '/' || (!path.startsWith('/assets/') && !path.split('/').pop().includes('.'))) {
+  if (path === '/') {
     request.uri = '/index.html';
+  } else if (!path.startsWith('/assets/') && !path.split('/').pop().includes('.')) {
+    request.uri = '/app.html';
   }
   return request;
 }

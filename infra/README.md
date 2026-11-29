@@ -11,8 +11,11 @@ unchanged when moving files: those identify the existing production resources.
   original-photo reveal store. The unversioned `media/` and `reveals/` prefixes
   both have 30-day lifecycle expiration and incomplete multipart-upload cleanup.
 - One CloudFront distribution with ACM TLS and Route 53 apex A/AAAA records.
-  - Default: private web bucket through OAC; extensionless SPA routes rewrite to
-    `index.html` using a viewer function on this behavior only.
+  - Default: private web bucket through OAC; the homepage rewrites to the
+    pre-rendered `index.html`, while extensionless SPA routes rewrite to
+    `app.html`, using a viewer function on this behavior only.
+    Publish the frontend build containing `app.html` before deploying this
+    rewrite, or direct app routes will fail until the shell is present.
   - `/api/*`: HTTPS-only origin at `origin.guesswhossanta.com`; caching disabled;
     no SPA rewrite and no HTML error fallback.
   - `/media/*`: private media bucket through OAC **and trusted-key signatures**.
