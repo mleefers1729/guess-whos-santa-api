@@ -34,7 +34,7 @@ export function createMonitorRouter({ repository, secureCookies, rateLimitEnable
       return res.status(403).json({ error: 'Open this site to continue' });
     }
     const { placement, event, destination } = req.body ?? {};
-    if (!['home', 'lobby', 'guessing', 'results'].includes(placement)
+    if (!['home', 'home-top', 'lobby', 'guessing', 'results'].includes(placement)
       || !['impression', 'click'].includes(event)
       || (event === 'click' ? !['ios', 'android', 'website'].includes(destination) : destination !== undefined)) {
       return res.status(400).json({ error: 'Invalid ad event' });

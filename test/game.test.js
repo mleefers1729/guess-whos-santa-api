@@ -661,7 +661,7 @@ test('ad events persist totals and expose exactly 30 zero-filled UTC days only t
   assert.ok(before.ad_started_at);
   assert.equal(before.ad_daily.length, 30);
   assert.ok(before.ad_daily.every((day) => day.impressions === 0 && day.clicks === 0));
-  for (const placement of ['home', 'lobby', 'guessing', 'results']) {
+  for (const placement of ['home', 'home-top', 'lobby', 'guessing', 'results']) {
     assert.equal((await call('POST', '/api/monitor/ad-events', { json: { placement, event: 'impression' } })).status, 204);
   }
   await Promise.all(['ios', 'android', 'website', 'website'].map(async (destination) => {
@@ -677,12 +677,12 @@ test('ad events persist totals and expose exactly 30 zero-filled UTC days only t
     RETURNING to_char(day, 'YYYY-MM-DD') AS day`)).rows.map((row) => row.day);
   const stats = await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie });
   assert.equal(stats.headers.get('cache-control'), 'no-store');
-  assert.equal(Number(stats.body.ad_impressions), 24);
+  assert.equal(Number(stats.body.ad_impressions), 25);
   assert.equal(Number(stats.body.ad_clicks), 10);
   assert.equal(stats.body.ad_daily.length, 30);
   assert.deepEqual(stats.body.ad_daily[0], { day: dates[1], impressions: 5, clicks: 1 });
   const today = (await pool.query("SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day")).rows[0].day;
-  assert.deepEqual(stats.body.ad_daily[29], { day: today, impressions: 4, clicks: 4 });
+  assert.deepEqual(stats.body.ad_daily[29], { day: today, impressions: 5, clicks: 4 });
   assert.deepEqual(stats.body.ad_daily[27], { day: dates[0], impressions: 7, clicks: 2 });
   assert.ok(stats.body.ad_daily.filter((_, index) => ![0, 27, 29].includes(index))
     .every((day) => day.impressions === 0 && day.clicks === 0));

@@ -104,11 +104,14 @@ INSERT INTO monitor_totals (id) VALUES (true) ON CONFLICT DO NOTHING;
 ALTER TABLE monitor_totals ADD COLUMN IF NOT EXISTS ad_started_at timestamptz NOT NULL DEFAULT now();
 CREATE TABLE IF NOT EXISTS monitor_ad_daily (
   day date NOT NULL,
-  placement text NOT NULL CHECK (placement IN ('home', 'lobby', 'guessing', 'results')),
+  placement text NOT NULL,
   impressions bigint NOT NULL DEFAULT 0 CHECK (impressions >= 0),
   clicks bigint NOT NULL DEFAULT 0 CHECK (clicks >= 0),
   PRIMARY KEY (day, placement)
 );
+ALTER TABLE monitor_ad_daily DROP CONSTRAINT IF EXISTS monitor_ad_daily_placement_check;
+ALTER TABLE monitor_ad_daily ADD CONSTRAINT monitor_ad_daily_placement_check
+  CHECK (placement IN ('home', 'home-top', 'lobby', 'guessing', 'results'));
 CREATE TABLE IF NOT EXISTS monitor_visitors (
   token_hash bytea PRIMARY KEY,
   first_seen timestamptz NOT NULL DEFAULT now(),

@@ -65,8 +65,8 @@ schedule. Active history applies the configured party retention period.
 
 `POST /api/monitor/ad-events` accepts `{placement, event, destination?}` without
 sign-in, but requires `X-Santa-Request: 1`, rejects cross-site requests, and is
-limited to 120 events/minute/IP. Placements are `home`, `lobby`, `guessing`, and
-`results`. Events are `impression` or `click`; clicks require `ios`, `android`,
+limited to 120 events/minute/IP. Placements are `home`, `home-top`, `lobby`,
+`guessing`, and `results`. Events are `impression` or `click`; clicks require `ios`, `android`,
 or `website` as the destination. Impressions must omit the destination.
 The browser counts an impression after at least 50% of the ad is visible in
 a visible tab for one continuous second, once per placement per page load,
