@@ -96,8 +96,11 @@ export function createS3Storage({ region, mediaBucket, revealBucket, publicOrigi
   return {
     async put(key, body) {
       await s3.send(new PutObjectCommand({
-        Bucket: bucketFor(key), Key: key, Body: body, ContentType: 'image/webp',
-        CacheControl: 'private, max-age=3600',
+        Bucket: bucketFor(key), Key: key, Body: body,
+        ContentType: key.startsWith('shares/') ? 'image/png' : 'image/webp',
+        CacheControl: key.startsWith('shares/')
+          ? 'public, max-age=86400, immutable'
+          : 'private, max-age=3600',
       }));
     },
     async remove(keys) {

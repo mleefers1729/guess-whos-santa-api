@@ -26,15 +26,33 @@ test('database is private, encrypted and protected from deletion', () => {
   template.resourceCountIs('AWS::EC2::NatGateway', 0);
 });
 
-test('only masked media prefix is writable and expires after 30 days', () => {
+test('masked photos and shared result images expire after 30 days', () => {
   template.hasResourceProperties('AWS::S3::Bucket', {
     LifecycleConfiguration: {
-      Rules: Match.arrayWith([Match.objectLike({ Prefix: 'media/', ExpirationInDays: 30, Status: 'Enabled' })]),
+      Rules: Match.arrayWith([
+        Match.objectLike({ Prefix: 'media/', ExpirationInDays: 30, Status: 'Enabled' }),
+        Match.objectLike({ Prefix: 'shares/', ExpirationInDays: 30, Status: 'Enabled' }),
+      ]),
     },
     PublicAccessBlockConfiguration: {
       BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true,
     },
   });
+});
+
+test('shared images are publicly readable only through their dedicated CDN path', () => {
+  const [distribution] = Object.values(template.findResources('AWS::CloudFront::Distribution'));
+  const distributionConfig = distribution.Properties.DistributionConfig;
+  const behaviors = distributionConfig.CacheBehaviors;
+  const shares = behaviors.find((behavior) => behavior.PathPattern === '/shares/*');
+  const media = behaviors.find((behavior) => behavior.PathPattern === '/media/*');
+  const origins = new Map(distributionConfig.Origins.map((origin) => [origin.Id, origin]));
+  assert.ok(shares);
+  assert.deepEqual(origins.get(shares.TargetOriginId).DomainName, origins.get(media.TargetOriginId).DomainName);
+  assert.equal(shares.TrustedKeyGroups, undefined);
+  assert.equal(shares.ViewerProtocolPolicy, 'https-only');
+  assert.notEqual(shares.CachePolicyId, media.CachePolicyId);
+  assert.equal(shares.FunctionAssociations, undefined);
 });
 
 test('original photos have a separate private encrypted bucket with 30-day expiration', () => {

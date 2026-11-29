@@ -145,7 +145,7 @@ before hashing and are never logged or returned by the API.
 | `POST /parties/:code/submission-notifications/seen` `{playerIds}` | host | Marks 1-100 submission updates seen; hides them across devices without affecting email delivery; repeated acknowledgements are safe |
 | `GET /parties/:code/notification-access` | notification link bearer | Validates that link specifically and returns its member's party state, regardless of any account cookie |
 | `PUT /parties/:code/media-consent` `{kind, granted}` | members | Lobby only; `kind` is `camera` or `photos`, `granted` is a boolean |
-| `PUT /parties/:code/photo` | members | Multipart `photo` + `x`, `y`, `zoom`, `source` (`camera` or `photos`), `shareConsent` (`true`); requires saved source consent; lobby only; replaces previous photo |
+| `PUT /parties/:code/photo` | members | Multipart `photo` + `x`, `y`, `zoom`, `source` (`camera` or `photos`), `shareConsent` (`true`), and optional `disguise` (`happy`, `sneezy`, `sleepy`, `grumpy`, `bashful`, `doc`, or `dopey`; defaults to `happy`); requires saved source consent; lobby only; replaces previous photo |
 | `POST /parties/:code/added-players` `{name}` | members | Lobby only; adds a phone-less player managed by the caller |
 | `DELETE /parties/:code/players/:id` | host, or the player's adder | Lobby only; deletes their photos and any players they added |
 | `PUT /parties/:code/notification-email` `{email}` | member | Changes that member's notification address; revokes previous notification links. If called using a notification link, returns `replacementToken` for the current browser |
@@ -238,6 +238,21 @@ copied or forwarded, so recipients should keep them private.
   name would not protect it (names are easy to guess) and would prevent showing
   it at the reveal; tokens are hashed instead.
 - Party members can still screenshot a revealed face; no web app can prevent that.
+
+### Social result previews
+
+- `POST /api/parties/:code/share-cards?as=:playerId` accepts one PNG result
+  image up to 8 MiB and returns an unlisted, signed link and its expiration
+  time. The caller must be a party member and the selected player must have
+  revealed. It requires the same-site request header and is limited to 10
+  requests per IP per 15 minutes.
+- The signed link serves Open Graph metadata so Facebook and other social
+  platforms can display the image preview. The image contains the party
+  leaderboard and only the sharing player's Santa disguise.
+- The link and CDN image are available for 30 days. The image file is normalized
+  as PNG and stored under a random `shares/<uuid>.png` key; an S3 lifecycle
+  rule expires it after 30 days. Social platforms may cache or retain their
+  preview longer than the link remains available.
 
 ## Hosting foundation
 

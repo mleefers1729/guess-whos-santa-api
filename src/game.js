@@ -1,8 +1,11 @@
-import { createHash, randomBytes, randomInt, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomInt, randomUUID } from 'node:crypto';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
+import sharp from 'sharp';
 import { ImageError, parseAlignment, photoKeys, processPhoto } from './photos.js';
+
+const DISGUISES = new Set(['happy', 'sneezy', 'sleepy', 'grumpy', 'bashful', 'doc', 'dopey']);
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const CODE_LENGTH = 6;
@@ -10,6 +13,8 @@ const CODE_LENGTH = 6;
 const URL_TTL_MS = 15 * 60 * 1000;
 const URL_BUCKET_MS = 5 * 60 * 1000;
 const MIN_SANTAS = 2;
+const SHARE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_SHARE_IMAGE_BYTES = 8 * 1024 * 1024;
 const imageTypes = new Set(['image/jpeg', 'image/png', 'image/webp']);
 
 const httpError = (status, message) => Object.assign(new Error(message), { status });
@@ -151,6 +156,7 @@ export function buildState({ me, party, snapshot, storage, now = Date.now() }) {
       }),
       ...(crew.has(player.id) && {
         eyesUrl: photo ? storage.url(photo.eyes_key, expiresAt) : null,
+        disguise: photo?.disguise ?? 'happy',
         mediaConsent: player.media_consent,
       }),
     };
@@ -192,7 +198,7 @@ export function buildState({ me, party, snapshot, storage, now = Date.now() }) {
       const santas = santaOrder(snapshot.photos, player.id).map((photo, index) => {
         const guesses = snapshot.guesses.filter((guess) => guess.photo_id === photo.id);
         const myGuess = guesses.find((guess) => guess.guesser_id === player.id)?.guessed_player_id ?? null;
-        const common = { id: photo.id, number: index + 1, eyesUrl: storage.url(photo.eyes_key, expiresAt), myGuess };
+        const common = { id: photo.id, number: index + 1, eyesUrl: storage.url(photo.eyes_key, expiresAt), disguise: photo.disguise ?? 'happy', myGuess };
         return revealed ? {
           ...common, faceUrl: storage.url(photo.face_key, expiresAt), playerId: photo.player_id,
           correctCount: guesses.filter((guess) => guess.guessed_player_id === photo.player_id).length,
@@ -207,7 +213,9 @@ export function buildState({ me, party, snapshot, storage, now = Date.now() }) {
   return { state, etag: `W/"${party.version}-${me.id}-${rolls}"` };
 }
 
-export function createGameRouter({ repository, storage, maxUploadBytes, rateLimitEnabled = true }) {
+export function createGameRouter({
+  repository, storage, maxUploadBytes, rateLimitEnabled = true, shareClientOrigin, shareSecret,
+}) {
   const router = express.Router();
   const limiter = (limit, windowMs = 15 * 60 * 1000) => (rateLimitEnabled ? rateLimit({
     windowMs, limit, standardHeaders: 'draft-8', legacyHeaders: false,
@@ -215,10 +223,18 @@ export function createGameRouter({ repository, storage, maxUploadBytes, rateLimi
   }) : (_req, _res, next) => next());
   const upload = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: maxUploadBytes, files: 1, fields: 5, parts: 6 },
+    limits: { fileSize: maxUploadBytes, files: 1, fields: 6, parts: 7 },
     fileFilter: (_req, file, done) => done(imageTypes.has(file.mimetype)
       ? null : httpError(415, 'Only JPEG, PNG, and WebP images are supported'), imageTypes.has(file.mimetype)),
   });
+  const shareUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: { fileSize: MAX_SHARE_IMAGE_BYTES, files: 1, fields: 0, parts: 1 },
+    fileFilter: (_req, file, done) => done(file.mimetype === 'image/png'
+      ? null : httpError(415, 'Share images must be PNG files'), file.mimetype === 'image/png'),
+  });
+  const signShareCard = (id, expires) => createHmac('sha256', shareSecret)
+    .update(`${id}\n${expires}`).digest('base64url');
 
   router.use((_req, res, next) => {
     res.set('Cache-Control', 'no-store');
@@ -333,6 +349,42 @@ export function createGameRouter({ repository, storage, maxUploadBytes, rateLimi
     next();
   }
 
+  router.post('/parties/:code/share-cards',
+    limiter(10),
+    authenticate,
+    actor,
+    (req, _res, next) => {
+      if (req.get('x-santa-request') !== '1' || req.get('sec-fetch-site') === 'cross-site') {
+        return next(httpError(403, 'Open this site to continue'));
+      }
+      next();
+    },
+    shareUpload.single('image'),
+    async (req, res) => {
+      if (!req.actor.revealed_at) throw httpError(409, 'Reveal your results before sharing');
+      if (!req.file) throw httpError(400, 'A share image is required');
+
+      let output;
+      try {
+        const image = sharp(req.file.buffer, { limitInputPixels: 20_000_000 });
+        const metadata = await image.metadata();
+        if (metadata.format !== 'png' || (metadata.pages ?? 1) !== 1) throw new Error('Unsupported image content');
+        output = await image.png({ compressionLevel: 9 }).toBuffer();
+      } catch {
+        throw httpError(422, 'The share image must be a valid, single-frame PNG');
+      }
+
+      const id = randomUUID();
+      const key = `shares/${id}.png`;
+      const expiresAt = new Date(Date.now() + SHARE_RETENTION_MS);
+      await storage.put(key, output);
+      const expires = Math.floor(expiresAt.getTime() / 1000);
+      const shareUrl = new URL(`/api/share-cards/${id}`, shareClientOrigin);
+      shareUrl.searchParams.set('expires', String(expires));
+      shareUrl.searchParams.set('signature', signShareCard(id, expires));
+      res.status(201).json({ url: shareUrl.href, expiresAt: expiresAt.toISOString() });
+    });
+
   router.get('/parties/:code/notification-access', limiter(60), async (req, res) => {
     const token = /^Bearer ([\w-]{43})$/.exec(req.get('authorization') ?? '')?.[1];
     const me = token && await repository.findNotificationPlayer(readCode(req.params.code), hashToken(token));
@@ -384,10 +436,11 @@ export function createGameRouter({ repository, storage, maxUploadBytes, rateLimi
   router.put('/parties/:code/photo', limiter(30), authenticate, actor, upload.single('photo'), async (req, res) => {
     if (!req.file) throw httpError(400, 'A photo file is required');
     if (req.me.phase !== 'lobby') throw httpError(409, 'Photos are locked once guessing starts');
-    const { source, shareConsent } = req.body ?? {};
+    const { source, shareConsent, disguise = 'happy' } = req.body ?? {};
     if (!['camera', 'photos'].includes(source) || shareConsent !== 'true') {
       throw httpError(400, 'Photo source and explicit party-sharing consent are required');
     }
+    if (!DISGUISES.has(disguise)) throw httpError(400, 'Choose a valid Santa disguise');
     if (!req.actor.media_consent[source]?.granted) {
       throw httpError(403, 'Allow this photo source before uploading');
     }
@@ -398,7 +451,7 @@ export function createGameRouter({ repository, storage, maxUploadBytes, rateLimi
       if (error instanceof ImageError) throw httpError(422, error.message);
       throw error;
     }
-    const photo = { id: randomUUID() };
+    const photo = { id: randomUUID(), disguise };
     Object.assign(photo, photoKeys(req.me.party_id, photo.id));
     await Promise.all([storage.put(photo.eyesKey, processed.eyes), storage.put(photo.faceKey, processed.face)]);
     const result = await repository.savePhoto({

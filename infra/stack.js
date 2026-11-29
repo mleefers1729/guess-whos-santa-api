@@ -128,6 +128,11 @@ export class SantaStack extends Stack {
         prefix: 'media/',
         expiration: Duration.days(30),
         abortIncompleteMultipartUploadAfter: Duration.days(1),
+      }, {
+        id: 'ExpireSharedResultImages',
+        prefix: 'shares/',
+        expiration: Duration.days(30),
+        abortIncompleteMultipartUploadAfter: Duration.days(1),
       }],
     });
     const revealBucket = new s3.Bucket(this, 'RevealBucket', {
@@ -231,6 +236,7 @@ export class SantaStack extends Stack {
       },
     });
     mediaBucket.grantReadWrite(task.taskRole, 'media/*');
+    mediaBucket.grantReadWrite(task.taskRole, 'shares/*');
     revealBucket.grantReadWrite(task.taskRole, 'reveals/*');
     const service = new ecs.FargateService(this, 'ApiService', {
       cluster, taskDefinition: task, desiredCount: 2,
@@ -342,6 +348,14 @@ export class SantaStack extends Stack {
           trustedKeyGroups: [keyGroup],
           cachePolicy: new cloudfront.CachePolicy(this, 'MediaCache', {
             minTtl: Duration.seconds(0), defaultTtl: Duration.minutes(5), maxTtl: Duration.minutes(5),
+          }),
+          responseHeadersPolicy: headers,
+        },
+        '/shares/*': {
+          origin: origins.S3BucketOrigin.withOriginAccessControl(mediaBucket),
+          viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
+          cachePolicy: new cloudfront.CachePolicy(this, 'SharedImageCache', {
+            minTtl: Duration.seconds(0), defaultTtl: Duration.days(1), maxTtl: Duration.days(1),
           }),
           responseHeadersPolicy: headers,
         },

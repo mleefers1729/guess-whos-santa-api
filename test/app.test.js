@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -7,6 +8,7 @@ import { after, before, test } from 'node:test';
 import sharp from 'sharp';
 import { createApp } from '../src/app.js';
 import { readConfig } from '../src/config.js';
+import { createLocalStorage } from '../src/photos.js';
 
 let server;
 let baseUrl;
@@ -182,4 +184,76 @@ test('uploads are rate limited with a JSON error', async (t) => {
   assert.ok(response.headers.has('retry-after'));
   response = await fetch(`${url}/api/uploads`, { method: 'POST' });
   assert.deepEqual(await response.json(), { error: 'Too many uploads; try again later' });
+});
+
+test('share cards publish a signed, expiring social preview with a public image', async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'santa-share-'));
+  const storage = createLocalStorage({ directory, secret: 'share-test-secret' });
+  const playerId = '123e4567-e89b-42d3-a456-426614174000';
+  const token = 'party-share-test-token-123456789';
+  const tokenHash = createHash('sha256').update(token).digest();
+  const player = { id: playerId, code: 'ABC234', party_id: 'party-id', phase: 'guessing', revealed_at: new Date() };
+  const repository = {
+    findNotificationPlayer: async () => null,
+    findPlayer: async (code, hash) => code === player.code && hash.equals(tokenHash) ? player : null,
+    findAddedPlayer: async () => null,
+  };
+  const app = await createApp({
+    ...readConfig({ CLIENT_ORIGIN: 'https://guesswhosanta.example' }),
+    rateLimitEnabled: false,
+  }, { storage, repository });
+  const instance = app.listen(0, '127.0.0.1');
+  await once(instance, 'listening');
+  t.after(async () => {
+    await new Promise((resolve) => instance.close(resolve));
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const image = await sharp({
+    create: { width: 120, height: 80, channels: 3, background: '#214e3c' },
+  }).png().toBuffer();
+  const body = new FormData();
+  body.append('image', new Blob([image], { type: 'image/png' }), 'leaderboard.png');
+  const path = `/api/parties/${player.code}/share-cards?as=${playerId}`;
+  const baseUrl = `http://127.0.0.1:${instance.address().port}`;
+  assert.equal((await fetch(`${baseUrl}${path}`, { method: 'POST' })).status, 401);
+  assert.equal((await fetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}` },
+  })).status, 403);
+  const response = await fetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    body,
+    headers: { 'X-Santa-Request': '1', Authorization: `Bearer ${token}` },
+  });
+  assert.equal(response.status, 201);
+  const result = await response.json();
+  assert.ok(Date.parse(result.expiresAt) > Date.now() + 29 * 24 * 60 * 60 * 1000);
+
+  const shareUrl = new URL(result.url);
+  const page = await fetch(`${baseUrl}${shareUrl.pathname}${shareUrl.search}`);
+  assert.equal(page.status, 200);
+  assert.match(page.headers.get('cache-control'), /max-age=300/);
+  const html = await page.text();
+  assert.match(html, /property="og:title"/);
+  assert.match(html, /property="og:image"/);
+  const imageUrl = new URL(html.match(/property="og:image" content="([^"]+)"/)[1].replaceAll('&amp;', '&'));
+  const sharedImage = await fetch(`${baseUrl}${imageUrl.pathname}${imageUrl.search}`);
+  assert.equal(sharedImage.status, 200);
+  assert.equal(sharedImage.headers.get('content-type'), 'image/png');
+  assert.equal(await sharp(Buffer.from(await sharedImage.arrayBuffer())).metadata().then(({ format }) => format), 'png');
+
+  player.revealed_at = null;
+  const unrevealedBody = new FormData();
+  unrevealedBody.append('image', new Blob([image], { type: 'image/png' }), 'leaderboard.png');
+  assert.equal((await fetch(`${baseUrl}${path}`, {
+    method: 'POST',
+    body: unrevealedBody,
+    headers: { 'X-Santa-Request': '1', Authorization: `Bearer ${token}` },
+  })).status, 409);
+
+  shareUrl.searchParams.set('signature', 'invalid');
+  assert.equal((await fetch(`${baseUrl}${shareUrl.pathname}${shareUrl.search}`)).status, 404);
+  shareUrl.searchParams.set('expires', '1');
+  assert.equal((await fetch(`${baseUrl}${shareUrl.pathname}${shareUrl.search}`)).status, 410);
 });

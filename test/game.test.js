@@ -123,6 +123,7 @@ test('each managed player gets a stable shuffled order and their own reveal', ()
   }));
   const photos = players.map((player, i) => ({
     id: `photo-${i}`, player_id: player.id, eyes_key: `eyes/${i}`, face_key: `faces/${i}`,
+    ...(i === 0 && { disguise: 'sneezy' }),
   }));
   const args = {
     me: players[0], party: { code: 'ABCDEF', phase: 'guessing', version: 1 },
@@ -134,6 +135,11 @@ test('each managed player gets a stable shuffled order and their own reveal', ()
   assert.notDeepEqual(mine.santas.map((santa) => santa.id), added.santas.map((santa) => santa.id));
   assert.deepEqual(mine.santas.map((santa) => santa.id), buildState(args).state.views['player-0'].santas.map((santa) => santa.id));
   assert.equal(mine.santas.filter((santa) => santa.isMine).length, 1);
+  assert.equal(state.players[0].disguise, 'sneezy');
+  assert.equal(state.players[1].disguise, 'happy');
+  assert.equal(Object.hasOwn(state.players[2], 'disguise'), false);
+  assert.equal(mine.santas.find((santa) => santa.isMine).disguise, 'sneezy');
+  assert.equal(added.santas.find((santa) => santa.playerId === 'player-0').disguise, 'sneezy');
   assert.ok(mine.santas.every((santa) => !santa.faceUrl && !santa.playerId));
   assert.ok(added.santas.every((santa) => santa.faceUrl && santa.playerId));
 });
@@ -965,11 +971,18 @@ test('media consent is explicit, persisted per player, private to their crew, an
   assert.ok(Number.isFinite(Date.parse(saved.recordedAt)));
   assert.equal((await upload({ source: 'camera', shareConsent: false })).status, 400);
   assert.equal((await upload({ source: 'camera', shareConsent: '' })).status, 400);
+  assert.equal((await upload({ source: 'camera', disguise: 'not-a-santa' })).status, 400);
   assert.equal((await upload({ source: 'photos' })).status, 403, 'camera consent is not library consent');
   assert.equal((await readdir(directory, { recursive: true })).length, 0, 'unconsented photos never reach storage');
   const uploaded = await upload({ source: 'camera' });
   assert.equal(uploaded.status, 201);
   assert.equal(uploaded.body.players.find((p) => p.id === host.playerId).mediaConsent.sharing.granted, true);
+  assert.equal(uploaded.body.players.find((p) => p.id === host.playerId).disguise, 'happy');
+  const replaced = await upload({ source: 'camera', disguise: 'sneezy' });
+  assert.equal(replaced.status, 201);
+  assert.equal(replaced.body.players.find((p) => p.id === host.playerId).disguise, 'sneezy');
+  const restored = await call('GET', `/api/parties/${code}`, { token: host.token });
+  assert.equal(restored.body.players.find((p) => p.id === host.playerId).disguise, 'sneezy');
   await call('PUT', path, { token: host.token, json: { kind: 'camera', granted: false } });
   assert.equal((await upload({ source: 'camera' })).status, 403, 'declining updates a previous grant');
   const stored = await pool.query('SELECT media_consent FROM players WHERE id = $1', [host.playerId]);
@@ -1001,7 +1014,7 @@ test('a full party: masked eyes before reveal, real faces only for members after
 
   for (const [player, color] of [[host, 'red'], [ava, 'green'], [ben, 'blue']]) {
     const upload = await call('PUT', `/api/parties/${code}/photo`, {
-      token: player.token, body: photoForm(await photo(color), { x: 0, y: 0, zoom: 1.5 }),
+      token: player.token, body: photoForm(await photo(color), { x: 0, y: 0, zoom: 1.5, disguise: player === ava ? 'doc' : 'happy' }),
     });
     assert.equal(upload.status, 201);
     assert.equal(upload.body.me.hasPhoto, true);
@@ -1025,8 +1038,9 @@ test('a full party: masked eyes before reveal, real faces only for members after
   const serialized = JSON.stringify(guessing);
   assert.ok(!serialized.includes('reveals/'), 'no face URLs before reveal');
   for (const santa of guessing.santas) {
-    assert.deepEqual(Object.keys(santa).sort(), ['eyesUrl', 'id', 'isMine', 'myGuess', 'number']);
+    assert.deepEqual(Object.keys(santa).sort(), ['disguise', 'eyesUrl', 'id', 'isMine', 'myGuess', 'number']);
   }
+  assert.equal(guessing.santas.find((santa) => santa.isMine).disguise, 'doc');
   const eyes = await fetch(base + guessing.santas[0].eyesUrl);
   assert.equal(eyes.status, 200);
   assert.deepEqual(await sharp(Buffer.from(await eyes.arrayBuffer())).metadata().then(({ width, height }) => [width, height]), [420, 96]);
@@ -1081,6 +1095,7 @@ test('a full party: masked eyes before reveal, real faces only for members after
   assert.equal(final.phase, 'reveal');
   assert.ok(final.leaderboard.every((row) => Array.isArray(row.badges)));
   const avaSanta = reveal.santas.find((santa) => santa.playerId === ava.playerId);
+  assert.equal(avaSanta.disguise, 'doc');
   const face = await fetch(base + avaSanta.faceUrl);
   assert.equal(face.status, 200);
   assert.equal(face.headers.get('cache-control'), 'private, no-store');

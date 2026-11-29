@@ -61,6 +61,7 @@ CREATE TABLE IF NOT EXISTS photos (
   face_key text NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+ALTER TABLE photos ADD COLUMN IF NOT EXISTS disguise text NOT NULL DEFAULT 'happy';
 CREATE INDEX IF NOT EXISTS photos_party_idx ON photos (party_id);
 CREATE TABLE IF NOT EXISTS guesses (
   guesser_id uuid NOT NULL REFERENCES players (id) ON DELETE CASCADE,
@@ -367,7 +368,7 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
           FROM players pl LEFT JOIN accounts a ON a.id = pl.account_id
           LEFT JOIN guess_notifications n ON n.player_id = pl.id
           WHERE pl.party_id = $1 ORDER BY pl.created_at, pl.id`, [partyId]),
-        pool.query('SELECT id, player_id, eyes_key, face_key FROM photos WHERE party_id = $1 ORDER BY id', [partyId]),
+        pool.query('SELECT id, player_id, eyes_key, face_key, disguise FROM photos WHERE party_id = $1 ORDER BY id', [partyId]),
         pool.query(`
           SELECT g.guesser_id, g.photo_id, g.guessed_player_id, g.created_at
           FROM guesses g JOIN photos ph ON ph.id = g.photo_id
@@ -428,10 +429,10 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
         const { rows } = await client.query(
           'SELECT eyes_key, face_key FROM photos WHERE player_id = $1', [playerId]);
         await client.query(`
-          INSERT INTO photos (id, party_id, player_id, eyes_key, face_key) VALUES ($1, $2, $3, $4, $5)
+          INSERT INTO photos (id, party_id, player_id, eyes_key, face_key, disguise) VALUES ($1, $2, $3, $4, $5, $6)
           ON CONFLICT (player_id) DO UPDATE SET id = EXCLUDED.id, eyes_key = EXCLUDED.eyes_key,
-            face_key = EXCLUDED.face_key, created_at = now()`,
-        [photo.id, partyId, playerId, photo.eyesKey, photo.faceKey]);
+            face_key = EXCLUDED.face_key, disguise = EXCLUDED.disguise, created_at = now()`,
+        [photo.id, partyId, playerId, photo.eyesKey, photo.faceKey, photo.disguise]);
         await client.query(`
           UPDATE players SET media_consent = media_consent || jsonb_build_object('sharing',
             jsonb_build_object('granted', true, 'recordedAt', now(), 'recordedBy', $2::text, 'version', 1))
