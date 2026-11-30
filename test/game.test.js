@@ -1091,10 +1091,13 @@ test('monitor excludes admin-hosted parties and all their players from active ca
     assert.equal(result.history.at(-1).active_players, Number(result.active_players));
     assert.equal(result.history.at(-2).active_parties, 0, 'admin party excluded from earlier days');
     assert.equal(result.history.at(-2).active_players, 0, 'all admin-party players excluded from earlier days');
-    assert.equal(Number(result.parties_created), Number(before.parties_created) + 2, 'creation totals unchanged');
+    assert.equal(Number(result.parties_created), Number(before.parties_created) + 1, 'admin creation excluded');
+    assert.equal(result.history.at(-1).parties_created, before.history.at(-1).parties_created + 1);
   }
   await pool.query('DELETE FROM parties WHERE id = $1', [ownId]);
   const deleted = await stats();
+  assert.equal(Number(deleted.parties_created), Number(before.parties_created) + 1, 'exclusion survives party deletion');
+  assert.equal(deleted.history.at(-1).parties_created, before.history.at(-1).parties_created + 1);
   assert.equal(deleted.history.at(-2).active_parties, 0);
   assert.equal(deleted.history.at(-2).active_players, 0, 'exclusion survives cascading party deletion');
 });
@@ -1115,14 +1118,79 @@ test('monitor excludes a legacy party when its host links to the admin account',
     WHERE party_id = (SELECT id FROM parties WHERE code = $1)`, [host.code]);
   const unlinked = await stats();
   assert.equal(Number(unlinked.active_players), Number(before.active_players) + 2);
+  assert.equal(Number(unlinked.parties_created), Number(before.parties_created) + 1);
   assert.equal(unlinked.history.at(-2).active_players, 2);
   await pool.query('DELETE FROM players WHERE id = $1', [guest.playerId]);
   await pool.query('UPDATE players SET account_id = $2 WHERE id = $1', [host.playerId, adminUser.body.user.id]);
   const linked = await stats();
   assert.equal(Number(linked.active_parties), Number(before.active_parties));
   assert.equal(Number(linked.active_players), Number(before.active_players));
+  assert.equal(Number(linked.parties_created), Number(before.parties_created));
+  assert.equal(linked.history.at(-1).parties_created, before.history.at(-1).parties_created);
   assert.equal(linked.history.at(-1).active_players, Number(before.active_players));
   assert.equal(linked.history.at(-2).active_players, 0, 'linking excludes historical players already removed');
+});
+
+test('monitor excludes every creator email from creation totals, daily counts, and active metrics after deletion', { skip }, async (t) => {
+  const { call, signIn } = await serve(t);
+  const emails = ['mitchell.leefers@gmail.com', 'mitch@gettapweave.com', 'mitch@cribbi.co'];
+  t.after(() => pool.query('DELETE FROM login_codes WHERE email = ANY($1::text[])', [emails]));
+  const adminUser = await signIn(emails[0]);
+  const stats = async () => (await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie })).body;
+  const before = await stats();
+  const codes = [];
+  t.after(() => pool.query('DELETE FROM parties WHERE code = ANY($1::text[])', [codes]));
+  for (const email of emails) {
+    const user = email === emails[0] ? adminUser : await signIn(email);
+    if (email !== emails[0]) {
+      assert.equal((await call('GET', '/api/monitor/stats', { cookie: user.cookie })).status, 403, 'exclusion does not grant admin access');
+    }
+    for (let index = 0; index < 2; index += 1) {
+      const created = await call('POST', '/api/parties', { cookie: user.cookie, json: { name: 'Test host' } });
+      assert.equal(created.status, 201);
+      codes.push(created.body.code);
+      assert.equal((await call('POST', `/api/parties/${created.body.code}/players`, { json: { name: 'Guest' } })).status, 201);
+    }
+  }
+  const assertExcluded = async () => {
+    const result = await stats();
+    for (const metric of ['parties_created', 'active_parties', 'active_players', 'lobby', 'guessing', 'reveal']) {
+      assert.equal(Number(result[metric]), Number(before[metric]), `${metric} excludes all three creators`);
+    }
+    assert.equal(result.history.at(-1).parties_created, before.history.at(-1).parties_created);
+    assert.equal(result.history.at(-1).active_parties, before.history.at(-1).active_parties);
+    assert.equal(result.history.at(-1).active_players, before.history.at(-1).active_players);
+  };
+  await assertExcluded();
+  await pool.query('DELETE FROM parties WHERE code = ANY($1::text[])', [codes]);
+  await migrate(pool);
+  await assertExcluded();
+});
+
+test('monitor subtracts creator parties only from creation periods that originally counted them', { skip }, async () => {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const accountId = randomUUID();
+    const email = `${accountId}@example.com`;
+    await client.query('INSERT INTO accounts (id, email) VALUES ($1, $2)', [accountId, email]);
+    await client.query("UPDATE monitor_totals SET started_at = now() - interval '20 days', parties_created = 10");
+    await client.query("UPDATE monitor_history SET started_at = now() - interval '10 days'");
+    await client.query(`INSERT INTO monitor_daily (day, parties_created)
+      VALUES ((now() AT TIME ZONE 'UTC')::date, 4)
+      ON CONFLICT (day) DO UPDATE SET parties_created = 4`);
+    await client.query(`INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at, host_account_id)
+      VALUES ($1, 'party', now(), now() - interval '30 days', $4),
+        ($2, 'party', now(), now() - interval '15 days', $4),
+        ($3, 'party', now(), now(), $4)`, [randomUUID(), randomUUID(), randomUUID(), accountId]);
+    const result = await createRepository(client).monitorStats([email]);
+    assert.equal(Number(result.parties_created), 8, 'pre-tracking party is not subtracted from the total');
+    assert.equal(result.history.at(-1).parties_created, 3, 'baseline parties are not subtracted from daily activity');
+    assert.equal(result.history.at(-2).parties_created, 0, 'inactive day stays zero');
+  } finally {
+    await client.query('ROLLBACK');
+    client.release();
+  }
 });
 
 test('monitor history preserves daily counts, retention, and unavailable earlier values', { skip }, async (t) => {

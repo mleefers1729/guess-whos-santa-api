@@ -3,6 +3,7 @@ import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 
 const ADMIN_EMAIL = 'mitchell.leefers@gmail.com';
+const EXCLUDED_HOST_EMAILS = [ADMIN_EMAIL, 'mitch@gettapweave.com', 'mitch@cribbi.co'];
 
 export function createMonitorRouter({ repository, secureCookies, rateLimitEnabled }) {
   const router = express.Router();
@@ -46,7 +47,7 @@ export function createMonitorRouter({ repository, secureCookies, rateLimitEnable
   router.get('/monitor/stats', async (req, res) => {
     if (!req.account) return res.status(401).json({ error: 'Sign in to view the dashboard' });
     if (req.account.email !== ADMIN_EMAIL) return res.status(403).json({ error: 'This account cannot view the dashboard' });
-    res.json(await repository.monitorStats(req.account.id));
+    res.json(await repository.monitorStats(EXCLUDED_HOST_EMAILS));
   });
 
   return router;

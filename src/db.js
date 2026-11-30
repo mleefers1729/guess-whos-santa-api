@@ -302,16 +302,20 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
       [placement, event === 'impression' ? 1 : 0, event === 'click' ? 1 : 0]);
     },
 
-    async monitorStats(excludedHostAccountId) {
+    async monitorStats(excludedHostEmails) {
       const { rows } = await pool.query(`
         WITH excluded_parties AS (
-          SELECT id FROM monitor_lifetimes WHERE kind = 'party' AND host_account_id = $2
+          SELECT l.id, l.party_created_at FROM monitor_lifetimes l
+          JOIN accounts a ON a.id = l.host_account_id
+          WHERE l.kind = 'party' AND lower(a.email) = ANY($2::text[])
         ), active_monitor_parties AS (
           SELECT p.* FROM parties p
           WHERE p.created_at > now() - make_interval(days => $1)
             AND NOT EXISTS (SELECT 1 FROM excluded_parties e WHERE e.id = p.id)
         )
-        SELECT m.started_at, m.parties_created, m.page_loads, m.ad_started_at,
+        SELECT m.started_at,
+          m.parties_created - (SELECT count(*) FROM excluded_parties WHERE party_created_at >= m.started_at) AS parties_created,
+          m.page_loads, m.ad_started_at,
           (SELECT coalesce(sum(impressions), 0) FROM monitor_ad_daily) AS ad_impressions,
           (SELECT coalesce(sum(clicks), 0) FROM monitor_ad_daily) AS ad_clicks,
           (SELECT json_agg(json_build_object(
@@ -344,7 +348,9 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
               'page_loads', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
                 (SELECT coalesce(sum(page_loads), 0) FROM monitor_daily WHERE day = d.day) END,
               'parties_created', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
-                (SELECT coalesce(sum(parties_created), 0) FROM monitor_daily WHERE day = d.day) END,
+                (SELECT coalesce(sum(parties_created), 0) FROM monitor_daily WHERE day = d.day)
+                - (SELECT count(*) FROM excluded_parties
+                  WHERE party_created_at >= h.started_at AND (party_created_at AT TIME ZONE 'UTC')::date = d.day) END,
               'active_parties', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
                 (SELECT count(*) FROM monitor_lifetimes l WHERE l.kind = 'party' AND l.started_at < d.at_time
                   AND NOT EXISTS (SELECT 1 FROM excluded_parties e WHERE e.id = l.id)
@@ -375,7 +381,7 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
           (SELECT count(*) FROM active_monitor_parties WHERE phase = 'lobby') AS lobby,
           (SELECT count(*) FROM active_monitor_parties WHERE phase = 'guessing') AS guessing,
           (SELECT count(*) FROM active_monitor_parties WHERE phase = 'reveal') AS reveal
-        FROM monitor_totals m JOIN monitor_history h ON h.id = m.id WHERE m.id = true`, [retentionDays, excludedHostAccountId]);
+        FROM monitor_totals m JOIN monitor_history h ON h.id = m.id WHERE m.id = true`, [retentionDays, excludedHostEmails]);
       return rows[0];
     },
 
