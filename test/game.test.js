@@ -1024,7 +1024,7 @@ test('monitor requires the admin session and counts visits and retained parties'
   assert.match(visitorCookie, /SameSite=Lax/i);
   assert.equal((await call('POST', '/api/monitor/visit', { cookie: visitorCookie.split(';')[0] })).status, 204);
   assert.equal((await call('POST', '/api/monitor/visit', { headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
-  const created = await call('POST', '/api/parties', { cookie: adminUser.cookie, json: { name: 'Host' } });
+  const created = await call('POST', '/api/parties', { cookie: other.cookie, json: { name: 'Host' } });
   assert.equal(created.status, 201);
   assert.equal((await call('POST', `/api/parties/${created.body.code}/players`, { json: { name: 'Guest', email: 'guest@example.com' } })).status, 201);
 
@@ -1048,6 +1048,81 @@ test('monitor requires the admin session and counts visits and retained parties'
   assert.equal(Number(after.parties_created), Number(stats.body.parties_created));
   assert.equal(Number(after.active_players), Number(before.active_players));
   assert.equal(Number(after.history.at(-1).active_players), Number(after.active_players));
+});
+
+test('monitor excludes admin-hosted parties and all their players from active cards, stages, and history', { skip }, async (t) => {
+  const { call, signIn, createHost } = await serve(t);
+  t.after(() => pool.query('DELETE FROM login_codes WHERE email = $1', ['mitchell.leefers@gmail.com']));
+  const adminUser = await signIn('mitchell.leefers@gmail.com');
+  const stats = async () => (await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie })).body;
+  const before = await stats();
+  const own = (await call('POST', '/api/parties', { cookie: adminUser.cookie, json: { name: 'Admin' } })).body;
+  const publicParty = (await createHost({ name: 'Public host' })).body;
+  const codes = [own.code, publicParty.code];
+  t.after(() => pool.query('DELETE FROM parties WHERE code = ANY($1::text[])', [codes]));
+  assert.equal((await call('POST', `/api/parties/${own.code}/players`, { json: { name: 'Guest' } })).status, 201);
+  assert.equal((await call('POST', `/api/parties/${own.code}/added-players`, {
+    cookie: adminUser.cookie, json: { name: 'Managed child' },
+  })).status, 201);
+  assert.equal((await call('POST', `/api/parties/${publicParty.code}/players`, {
+    cookie: adminUser.cookie, json: { name: 'Visiting admin' },
+  })).status, 201);
+
+  const originalStart = (await pool.query('SELECT started_at FROM monitor_history')).rows[0].started_at;
+  t.after(() => pool.query('UPDATE monitor_history SET started_at = $1', [originalStart]));
+  const ownId = (await pool.query('SELECT id FROM parties WHERE code = $1', [own.code])).rows[0].id;
+  await pool.query("UPDATE monitor_history SET started_at = now() - interval '2 days'");
+  await pool.query(`UPDATE monitor_lifetimes SET started_at = now() - interval '1 day'
+    WHERE party_id = $1`, [ownId]);
+  // Simulate records created before host and membership metadata was introduced.
+  await pool.query(`UPDATE monitor_lifetimes SET host_account_id = NULL, party_id = NULL
+    WHERE party_id = $1`, [ownId]);
+  await migrate(pool);
+  await migrate(pool);
+  for (const phase of ['lobby', 'guessing', 'reveal']) {
+    await pool.query('UPDATE parties SET phase = $2 WHERE code = ANY($1::text[])', [codes, phase]);
+    const result = await stats();
+    assert.equal(Number(result.active_parties), Number(before.active_parties) + 1);
+    assert.equal(Number(result.active_players), Number(before.active_players) + 2);
+    for (const stage of ['lobby', 'guessing', 'reveal']) {
+      assert.equal(Number(result[stage]), Number(before[stage]) + (stage === phase ? 1 : 0));
+    }
+    assert.equal(result.history.at(-1).active_parties, Number(result.active_parties));
+    assert.equal(result.history.at(-1).active_players, Number(result.active_players));
+    assert.equal(result.history.at(-2).active_parties, 0, 'admin party excluded from earlier days');
+    assert.equal(result.history.at(-2).active_players, 0, 'all admin-party players excluded from earlier days');
+    assert.equal(Number(result.parties_created), Number(before.parties_created) + 2, 'creation totals unchanged');
+  }
+  await pool.query('DELETE FROM parties WHERE id = $1', [ownId]);
+  const deleted = await stats();
+  assert.equal(deleted.history.at(-2).active_parties, 0);
+  assert.equal(deleted.history.at(-2).active_players, 0, 'exclusion survives cascading party deletion');
+});
+
+test('monitor excludes a legacy party when its host links to the admin account', { skip }, async (t) => {
+  const { call, signIn, createHost } = await serve(t);
+  t.after(() => pool.query('DELETE FROM login_codes WHERE email = $1', ['mitchell.leefers@gmail.com']));
+  const adminUser = await signIn('mitchell.leefers@gmail.com');
+  const stats = async () => (await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie })).body;
+  const before = await stats();
+  const host = (await createHost({ name: 'Legacy host' })).body;
+  t.after(() => pool.query('DELETE FROM parties WHERE code = $1', [host.code]));
+  const guest = (await call('POST', `/api/parties/${host.code}/players`, { json: { name: 'Guest' } })).body;
+  const originalStart = (await pool.query('SELECT started_at FROM monitor_history')).rows[0].started_at;
+  t.after(() => pool.query('UPDATE monitor_history SET started_at = $1', [originalStart]));
+  await pool.query("UPDATE monitor_history SET started_at = now() - interval '2 days'");
+  await pool.query(`UPDATE monitor_lifetimes SET started_at = now() - interval '1 day'
+    WHERE party_id = (SELECT id FROM parties WHERE code = $1)`, [host.code]);
+  const unlinked = await stats();
+  assert.equal(Number(unlinked.active_players), Number(before.active_players) + 2);
+  assert.equal(unlinked.history.at(-2).active_players, 2);
+  await pool.query('DELETE FROM players WHERE id = $1', [guest.playerId]);
+  await pool.query('UPDATE players SET account_id = $2 WHERE id = $1', [host.playerId, adminUser.body.user.id]);
+  const linked = await stats();
+  assert.equal(Number(linked.active_parties), Number(before.active_parties));
+  assert.equal(Number(linked.active_players), Number(before.active_players));
+  assert.equal(linked.history.at(-1).active_players, Number(before.active_players));
+  assert.equal(linked.history.at(-2).active_players, 0, 'linking excludes historical players already removed');
 });
 
 test('monitor history preserves daily counts, retention, and unavailable earlier values', { skip }, async (t) => {

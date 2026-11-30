@@ -46,7 +46,7 @@ export function createMonitorRouter({ repository, secureCookies, rateLimitEnable
   router.get('/monitor/stats', async (req, res) => {
     if (!req.account) return res.status(401).json({ error: 'Sign in to view the dashboard' });
     if (req.account.email !== ADMIN_EMAIL) return res.status(403).json({ error: 'This account cannot view the dashboard' });
-    res.json(await repository.monitorStats());
+    res.json(await repository.monitorStats(req.account.id));
   });
 
   return router;

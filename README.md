@@ -66,6 +66,15 @@ counts include only retained parties (including players added by others); they
 decrease as players are removed or parties expire. A database trigger counts
 successful new parties even after their records are deleted.
 
+Active party/player counts, stage breakdowns, and active-count history exclude
+all parties hosted by the administrator account and every player in those
+parties. Other hosts' parties remain included, even if the administrator joins.
+Traffic, ads, and party-creation counts are unchanged. Host account IDs and
+party membership IDs are retained in monitoring history so the exclusion
+survives party deletion and applies when a legacy host links their account.
+Migration backfills retained parties; already-deleted records whose ownership
+or membership was never recorded cannot be retroactively classified.
+
 The admin response also includes `history_started_at` and `history`, an ordered
 array of UTC daily values for every card. Browser values count unique browsers
 visiting that day; page loads, parties created, and ad events are daily counts,

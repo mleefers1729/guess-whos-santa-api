@@ -147,11 +147,24 @@ CREATE TABLE IF NOT EXISTS monitor_lifetimes (
   ended_at timestamptz,
   PRIMARY KEY (kind, id)
 );
+ALTER TABLE monitor_lifetimes ADD COLUMN IF NOT EXISTS party_id uuid;
+ALTER TABLE monitor_lifetimes ADD COLUMN IF NOT EXISTS host_account_id uuid;
+CREATE INDEX IF NOT EXISTS monitor_lifetimes_party_idx ON monitor_lifetimes (party_id);
 CREATE OR REPLACE FUNCTION monitor_lifetime_change() RETURNS trigger AS $$
 DECLARE
   item_kind text := CASE WHEN TG_TABLE_NAME = 'parties' THEN 'party' ELSE 'player' END;
   party_start timestamptz;
+  item_party_id uuid;
 BEGIN
+  IF TG_TABLE_NAME = 'players' AND TG_OP <> 'DELETE' THEN
+    IF NEW.is_host AND NEW.account_id IS NOT NULL THEN
+      UPDATE monitor_lifetimes SET host_account_id = NEW.account_id
+        WHERE kind = 'party' AND id = NEW.party_id;
+    END IF;
+    IF TG_OP = 'UPDATE' THEN
+      RETURN NEW;
+    END IF;
+  END IF;
   IF TG_OP = 'UPDATE' THEN
     UPDATE monitor_lifetimes SET party_created_at = NEW.created_at
       WHERE (kind = 'party' AND id = NEW.id)
@@ -161,11 +174,13 @@ BEGIN
   IF TG_OP = 'INSERT' THEN
     IF item_kind = 'party' THEN
       party_start := NEW.created_at;
+      item_party_id := NEW.id;
     ELSE
       SELECT created_at INTO party_start FROM parties WHERE id = NEW.party_id;
+      item_party_id := NEW.party_id;
     END IF;
-    INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at)
-      VALUES (NEW.id, item_kind, now(), party_start);
+    INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at, party_id)
+      VALUES (NEW.id, item_kind, now(), party_start, item_party_id);
     RETURN NEW;
   END IF;
   UPDATE monitor_lifetimes SET ended_at = now() WHERE kind = item_kind AND id = OLD.id;
@@ -176,7 +191,7 @@ DROP TRIGGER IF EXISTS monitor_party_lifetime_trigger ON parties;
 CREATE TRIGGER monitor_party_lifetime_trigger AFTER INSERT OR DELETE OR UPDATE OF created_at ON parties
   FOR EACH ROW EXECUTE FUNCTION monitor_lifetime_change();
 DROP TRIGGER IF EXISTS monitor_player_lifetime_trigger ON players;
-CREATE TRIGGER monitor_player_lifetime_trigger AFTER INSERT OR DELETE ON players
+CREATE TRIGGER monitor_player_lifetime_trigger AFTER INSERT OR DELETE OR UPDATE OF account_id, is_host ON players
   FOR EACH ROW EXECUTE FUNCTION monitor_lifetime_change();
 INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at)
   SELECT p.id, 'party', h.started_at, p.created_at FROM parties p CROSS JOIN monitor_history h
@@ -185,6 +200,12 @@ INSERT INTO monitor_lifetimes (id, kind, started_at, party_created_at)
   SELECT pl.id, 'player', h.started_at, p.created_at
   FROM players pl JOIN parties p ON p.id = pl.party_id CROSS JOIN monitor_history h
   ON CONFLICT DO NOTHING;
+UPDATE monitor_lifetimes SET party_id = id WHERE kind = 'party' AND party_id IS NULL;
+UPDATE monitor_lifetimes l SET party_id = pl.party_id
+  FROM players pl WHERE l.kind = 'player' AND l.id = pl.id AND l.party_id IS NULL;
+UPDATE monitor_lifetimes l SET host_account_id = pl.account_id
+  FROM players pl WHERE l.kind = 'party' AND l.id = pl.party_id
+    AND pl.is_host AND pl.account_id IS NOT NULL AND l.host_account_id IS DISTINCT FROM pl.account_id;
 CREATE OR REPLACE FUNCTION monitor_party_created() RETURNS trigger AS $$
 BEGIN
   UPDATE monitor_totals SET parties_created = parties_created + 1 WHERE id = true;
@@ -281,8 +302,15 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
       [placement, event === 'impression' ? 1 : 0, event === 'click' ? 1 : 0]);
     },
 
-    async monitorStats() {
+    async monitorStats(excludedHostAccountId) {
       const { rows } = await pool.query(`
+        WITH excluded_parties AS (
+          SELECT id FROM monitor_lifetimes WHERE kind = 'party' AND host_account_id = $2
+        ), active_monitor_parties AS (
+          SELECT p.* FROM parties p
+          WHERE p.created_at > now() - make_interval(days => $1)
+            AND NOT EXISTS (SELECT 1 FROM excluded_parties e WHERE e.id = p.id)
+        )
         SELECT m.started_at, m.parties_created, m.page_loads, m.ad_started_at,
           (SELECT coalesce(sum(impressions), 0) FROM monitor_ad_daily) AS ad_impressions,
           (SELECT coalesce(sum(clicks), 0) FROM monitor_ad_daily) AS ad_clicks,
@@ -319,10 +347,12 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
                 (SELECT coalesce(sum(parties_created), 0) FROM monitor_daily WHERE day = d.day) END,
               'active_parties', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
                 (SELECT count(*) FROM monitor_lifetimes l WHERE l.kind = 'party' AND l.started_at < d.at_time
+                  AND NOT EXISTS (SELECT 1 FROM excluded_parties e WHERE e.id = l.id)
                   AND (l.ended_at IS NULL OR l.ended_at >= d.at_time)
                   AND l.party_created_at > d.at_time - make_interval(days => $1)) END,
               'active_players', CASE WHEN d.day >= (h.started_at AT TIME ZONE 'UTC')::date THEN
                 (SELECT count(*) FROM monitor_lifetimes l WHERE l.kind = 'player' AND l.started_at < d.at_time
+                  AND NOT EXISTS (SELECT 1 FROM excluded_parties e WHERE e.id = l.party_id)
                   AND (l.ended_at IS NULL OR l.ended_at >= d.at_time)
                   AND l.party_created_at > d.at_time - make_interval(days => $1)) END,
               'ad_impressions', CASE WHEN d.day >= (m.ad_started_at AT TIME ZONE 'UTC')::date THEN
@@ -340,13 +370,12 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
           ) AS history,
           (SELECT count(*) FROM monitor_visitors) AS browsers,
           (SELECT count(*) FROM monitor_visitors WHERE last_seen >= now() - interval '7 days') AS browsers_7d,
-          (SELECT count(*) FROM parties WHERE created_at > now() - make_interval(days => $1)) AS active_parties,
-          (SELECT count(*) FROM players pl JOIN parties pa ON pa.id = pl.party_id
-            WHERE pa.created_at > now() - make_interval(days => $1)) AS active_players,
-          (SELECT count(*) FROM parties WHERE phase = 'lobby' AND created_at > now() - make_interval(days => $1)) AS lobby,
-          (SELECT count(*) FROM parties WHERE phase = 'guessing' AND created_at > now() - make_interval(days => $1)) AS guessing,
-          (SELECT count(*) FROM parties WHERE phase = 'reveal' AND created_at > now() - make_interval(days => $1)) AS reveal
-        FROM monitor_totals m JOIN monitor_history h ON h.id = m.id WHERE m.id = true`, [retentionDays]);
+          (SELECT count(*) FROM active_monitor_parties) AS active_parties,
+          (SELECT count(*) FROM players pl JOIN active_monitor_parties pa ON pa.id = pl.party_id) AS active_players,
+          (SELECT count(*) FROM active_monitor_parties WHERE phase = 'lobby') AS lobby,
+          (SELECT count(*) FROM active_monitor_parties WHERE phase = 'guessing') AS guessing,
+          (SELECT count(*) FROM active_monitor_parties WHERE phase = 'reveal') AS reveal
+        FROM monitor_totals m JOIN monitor_history h ON h.id = m.id WHERE m.id = true`, [retentionDays, excludedHostAccountId]);
       return rows[0];
     },
 
