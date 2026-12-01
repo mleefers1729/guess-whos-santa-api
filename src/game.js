@@ -315,20 +315,23 @@ export function createGameRouter({
   });
 
   router.get('/capabilities', (_req, res) => {
-    res.json({ serverGeneratedShareCards: 1 });
+    res.json({ serverGeneratedShareCards: 1, guestHostingAndFunnel: 1 });
   });
 
-  router.post('/parties', limiter(20), async (req, res) => {
-    if (!req.account) throw httpError(401, 'Sign in with your email to host and save your party');
+  const guestHostLimit = limiter(5);
+  router.post('/parties', limiter(20), (req, res, next) => req.account ? next() : guestHostLimit(req, res, next), async (req, res) => {
     const host = newPlayer(readName(req.body), true);
-    host.accountId = req.account.id;
+    host.accountId = req.account?.id ?? null;
     const name = readPartyName(req.body?.partyName, { optional: true });
     const pack = readPack(req.body?.pack, siteBrand, seasonalPacks);
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const code = newCode();
       try {
         await repository.createParty({ partyId: randomUUID(), code, name, host, pack });
-        return res.status(201).json({ code, name: name ?? defaultPartyName(host.name, siteBrand), playerId: host.id, account: true });
+        return res.status(201).json({
+          code, name: name ?? defaultPartyName(host.name, siteBrand), playerId: host.id,
+          ...(req.account ? { account: true } : { token: host.token }),
+        });
       } catch (error) {
         if (!isUniqueViolation(error)) throw error;
       }

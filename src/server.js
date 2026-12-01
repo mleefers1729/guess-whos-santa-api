@@ -27,7 +27,7 @@ if (pool) {
   await migrate(pool);
   repository = createRepository(pool, { retentionDays: config.photoRetentionDays });
   const cleanup = () => Promise.all([
-    repository.deleteExpiredParties(config.photoRetentionDays), repository.cleanupAccounts(),
+    repository.deleteExpiredParties(config.photoRetentionDays), repository.cleanupAccounts(), repository.cleanupFunnel(),
   ])
     .catch((error) => console.error('Expired party cleanup failed', error));
   await cleanup();

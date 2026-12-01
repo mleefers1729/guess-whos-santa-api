@@ -111,6 +111,15 @@ CREATE TABLE IF NOT EXISTS monitor_ad_daily (
   clicks bigint NOT NULL DEFAULT 0 CHECK (clicks >= 0),
   PRIMARY KEY (day, placement)
 );
+CREATE TABLE IF NOT EXISTS monitor_funnel_daily (
+  day date NOT NULL,
+  event text NOT NULL,
+  source text NOT NULL,
+  campaign text NOT NULL,
+  viewport text NOT NULL,
+  count bigint NOT NULL DEFAULT 0 CHECK (count >= 0),
+  PRIMARY KEY (day, event, source, campaign, viewport)
+);
 ALTER TABLE monitor_ad_daily DROP CONSTRAINT IF EXISTS monitor_ad_daily_placement_check;
 ALTER TABLE monitor_ad_daily ADD CONSTRAINT monitor_ad_daily_placement_check
   CHECK (placement IN ('home', 'home-top', 'lobby', 'guessing', 'results'));
@@ -302,6 +311,19 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
       [placement, event === 'impression' ? 1 : 0, event === 'click' ? 1 : 0]);
     },
 
+    async recordFunnelEvent({ event, source, campaign, viewport }) {
+      await pool.query(`
+        INSERT INTO monitor_funnel_daily (day, event, source, campaign, viewport, count)
+        VALUES ((now() AT TIME ZONE 'UTC')::date, $1, $2, $3, $4, 1)
+        ON CONFLICT (day, event, source, campaign, viewport)
+        DO UPDATE SET count = monitor_funnel_daily.count + 1`,
+      [event, source, campaign, viewport]);
+    },
+
+    async cleanupFunnel() {
+      await pool.query("DELETE FROM monitor_funnel_daily WHERE day < (now() AT TIME ZONE 'UTC')::date - 89");
+    },
+
     async monitorStats(excludedHostEmails) {
       const { rows } = await pool.query(`
         WITH excluded_parties AS (
@@ -316,6 +338,10 @@ export function createRepository(pool, { retentionDays = 30 } = {}) {
         SELECT m.started_at,
           m.parties_created - (SELECT count(*) FROM excluded_parties WHERE party_created_at >= m.started_at) AS parties_created,
           m.page_loads, m.ad_started_at,
+          (SELECT coalesce(json_agg(row_to_json(funnel) ORDER BY funnel.event, funnel.source, funnel.campaign, funnel.viewport), '[]'::json)
+            FROM (SELECT event, source, campaign, viewport, sum(count) AS count FROM monitor_funnel_daily
+              WHERE day >= (now() AT TIME ZONE 'UTC')::date - 29
+              GROUP BY event, source, campaign, viewport) funnel) AS funnel,
           (SELECT coalesce(sum(impressions), 0) FROM monitor_ad_daily) AS ad_impressions,
           (SELECT coalesce(sum(clicks), 0) FROM monitor_ad_daily) AS ad_clicks,
           (SELECT json_agg(json_build_object(

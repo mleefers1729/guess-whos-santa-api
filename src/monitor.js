@@ -44,6 +44,23 @@ export function createMonitorRouter({ repository, secureCookies, rateLimitEnable
     res.status(204).end();
   });
 
+  router.post('/monitor/funnel-events', adLimit, async (req, res) => {
+    if (req.get('x-santa-request') !== '1' || req.get('sec-fetch-site') === 'cross-site') {
+      return res.status(403).json({ error: 'Open this site to continue' });
+    }
+    const { event, source, campaign, viewport } = req.body ?? {};
+    if (Object.keys(req.body ?? {}).length !== 4
+      || !['landing', 'host_intent', 'host_submit', 'code_sent', 'code_verified', 'party_created',
+        'invite_opened', 'invite_shared', 'photo_submitted', 'second_photo', 'game_started', 'revealed'].includes(event)
+      || !['facebook', 'instagram', 'google', 'other', 'direct'].includes(source)
+      || !['family', 'friends', 'coworkers', 'other', 'unspecified'].includes(campaign)
+      || !['narrow', 'wide'].includes(viewport)) {
+      return res.status(400).json({ error: 'Invalid funnel event' });
+    }
+    await repository.recordFunnelEvent({ event, source, campaign, viewport });
+    res.status(204).end();
+  });
+
   router.get('/monitor/stats', async (req, res) => {
     if (!req.account) return res.status(401).json({ error: 'Sign in to view the dashboard' });
     if (req.account.email !== ADMIN_EMAIL) return res.status(403).json({ error: 'This account cannot view the dashboard' });

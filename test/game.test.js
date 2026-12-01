@@ -1251,7 +1251,6 @@ test('monitor history preserves daily counts, retention, and unavailable earlier
 
 test('email accounts restore hosted parties across visits and API instances without local tokens', { skip }, async (t) => {
   const { call, signIn } = await serve(t);
-  assert.equal((await call('POST', '/api/parties', { json: { name: 'Host' } })).status, 401);
   const login = await signIn();
   const cookie = login.cookie;
   assert.match(login.headers.getSetCookie().find((value) => value.startsWith('santa-session=')), /HttpOnly/i);
@@ -1281,6 +1280,40 @@ test('email accounts restore hosted parties across visits and API instances with
   assert.equal((await call('GET', `/api/parties/${code}`, { cookie })).status, 401);
   assert.equal((await restarted.call('GET', `/api/parties/${code}`, { cookie: anotherDevice.cookie })).status, 200,
     'signing out revokes only this device');
+});
+
+test('a guest host retains host permissions and can link the party to an account', { skip }, async (t) => {
+  const { call, signIn } = await serve(t);
+  const created = await call('POST', '/api/parties', { json: { name: 'Guest host' } });
+  assert.equal(created.status, 201);
+  const { code, token, playerId } = created.body;
+  assert.match(token, /^[\w-]{43}$/);
+  assert.equal((await call('GET', `/api/parties/${code}`)).status, 401);
+  assert.equal((await call('GET', `/api/parties/${code}`, { token })).body.me.isHost, true);
+  const guest = (await call('POST', `/api/parties/${code}/players`, { json: { name: 'Guest' } })).body;
+  assert.equal((await call('PATCH', `/api/parties/${code}`, { token: guest.token, json: { name: 'Unauthorized' } })).status, 403);
+  const saved = await signIn(undefined, [{ code, token }]);
+  assert.deepEqual(saved.body.claimed, [code]);
+  const restored = await call('GET', `/api/parties/${code}`, { cookie: saved.cookie });
+  assert.equal(restored.body.me.id, playerId);
+  assert.equal(restored.body.me.isHost, true);
+  assert.equal((await call('GET', `/api/parties/${code}`, { token })).status, 401);
+});
+
+test('funnel events persist only allowlisted aggregate fields', { skip }, async (t) => {
+  const { call, signIn } = await serve(t);
+  t.after(() => pool.query('DELETE FROM login_codes WHERE email = $1', ['mitchell.leefers@gmail.com']));
+  const adminUser = await signIn('mitchell.leefers@gmail.com');
+  const event = { event: 'host_submit', source: 'facebook', campaign: 'family', viewport: 'narrow' };
+  const before = (await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie })).body.funnel
+    .find((row) => row.event === event.event && row.source === event.source && row.campaign === event.campaign && row.viewport === event.viewport);
+  assert.equal((await call('POST', '/api/monitor/funnel-events', { json: event })).status, 204);
+  assert.equal((await call('POST', '/api/monitor/funnel-events', { json: { ...event, email: 'private@example.com' } })).status, 400);
+  assert.equal((await call('POST', '/api/monitor/funnel-events', { json: { ...event, source: 'private' } })).status, 400);
+  assert.equal((await call('POST', '/api/monitor/funnel-events', { json: event, headers: { 'Sec-Fetch-Site': 'cross-site' } })).status, 403);
+  const after = (await call('GET', '/api/monitor/stats', { cookie: adminUser.cookie })).body.funnel
+    .find((row) => row.event === event.event && row.source === event.source && row.campaign === event.campaign && row.viewport === event.viewport);
+  assert.equal(Number(after.count), Number(before?.count ?? 0) + 1);
 });
 
 test('guest and legacy-host access link only with the original token and retain their player identity', { skip }, async (t) => {

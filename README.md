@@ -118,11 +118,25 @@ Totals include older days outside the chart. Ad tracking begins on migration;
 earlier impressions and clicks cannot be recovered. The chart includes a daily
 counts table for exact values and accessibility.
 
+`POST /api/monitor/funnel-events` records allowlisted event, source, campaign,
+and viewport categories only. It requires the same request header and cross-site
+check as ad events and shares its per-IP rate limit. Aggregate daily counts
+contain no party, account, or visitor identifiers and are deleted after 90 UTC
+days. Admin stats expose the last 30 UTC days, grouped by those dimensions.
+These client-reported events include creator/test activity and are not unique
+people or connected conversions; shares and the second-photo threshold are
+estimates. Raw campaign values are not stored.
+
 All routes are under `/api`, return `Cache-Control: no-store`, and use JSON
 errors `{ "error": "message" }`. Players authenticate with
 `Authorization: Bearer <token>`; the token is returned once on create/join and
 only its SHA-256 hash is stored. Account-backed players instead use a persistent
 HttpOnly session cookie; no player token is returned for them.
+Guests may create parties without an account; creation is limited to five per IP
+per 15 minutes per API instance, in addition to the general creation limit.
+These in-memory limits are not a distributed abuse defense. Deploy the API
+and complete its rollout before deploying the frontend that depends on guest
+hosting and funnel events.
 
 ### Passwordless accounts
 

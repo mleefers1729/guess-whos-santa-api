@@ -230,7 +230,7 @@ for (const siteBrand of ['santa', 'mask']) test(`${siteBrand} share cards publis
   const capabilities = await fetch(`${baseUrl}/api/capabilities`);
   assert.equal(capabilities.status, 200);
   assert.match(capabilities.headers.get('cache-control'), /no-store/);
-  assert.deepEqual(await capabilities.json(), { serverGeneratedShareCards: 1 });
+  assert.deepEqual(await capabilities.json(), { serverGeneratedShareCards: 1, guestHostingAndFunnel: 1 });
   assert.equal((await fetch(`${baseUrl}${path}`, { method: 'POST' })).status, 401);
   assert.equal((await fetch(`${baseUrl}${path}`, {
     method: 'POST',
